@@ -364,7 +364,8 @@ struct Reader {
 
   // The host register file is separate from guest command memory. Process each
   // contiguous span together so byte swapping and change detection can vectorize.
-  bool ReadConstants(uint32_t* __restrict dst, uint32_t words) {
+  template<bool ComparePrevious>
+  bool ReadWords(uint32_t* __restrict dst, uint32_t words) {
     uint32_t changed = 0;
     while (words) {
       const uint32_t span = mask ? std::min(words, mask - pos + 1) : words;
@@ -373,7 +374,7 @@ struct Reader {
         uint32_t value;
         std::memcpy(&value, src + size_t(i) * 4, sizeof(value));
         value = __builtin_bswap32(value);
-        changed |= dst[i] ^ value;
+        if constexpr (ComparePrevious) changed |= dst[i] ^ value;
         dst[i] = value;
       }
       Skip(span);
@@ -871,7 +872,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       generation = &generacion_fetch_;
     }
     if (generation && n && REXCVAR_GET(mp3_registros_en_bloque)) {
-      if (data.ReadConstants(registers_.data() + index, n)) {
+      if (data.ReadWords<true>(registers_.data() + index, n)) {
         ++*generation;
       }
       return;
@@ -1241,6 +1242,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
           REXCVAR_SET(nfsmw_nativo_pcf_barato, filtro != 0);
         }
         ++frame_serial_;
+        last_drawn_target_.fill(UINT32_MAX);
 #endif
         // VdSwap writes "SWAP", the frontbuffer's physical address and its size. The renderer presents whatever is
         // resolved (clears and, once the ring decoder feeds draws, the frame). Handheld 1280x720.
@@ -1640,9 +1642,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
         const uint32_t words = data.Read() & 0xFFFF;
         if (type > 1 || !words || words > count - 2) break;
         microcode_.resize(words);
-        for (uint32_t i = 0; i < words; ++i) {
-          microcode_[i] = data.Read();
-        }
+        data.ReadWords<false>(microcode_.data(), words);
         ShaderLoaded(type, 0);
         break;
       }
@@ -1836,8 +1836,10 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       ps_ = entry;
       ps_ligero_ = shaders.PixelLigero(entry);
       const uint64_t contenedor = entry ? entry->huella_contenedor : 0;
-      material_multitud_ = mp3::shaders::EsMaterialClub(contenedor);
-      const bool especializado = material_multitud_ ||
+      const bool piel_o_ropa = mp3::shaders::EsMaterialClub(contenedor);
+      // The sorted hair material is geometry pressure too. Its alpha shader stays intact.
+      material_multitud_ = piel_o_ropa || contenedor == UINT64_C(0x06266ad4526a8661);
+      const bool especializado = piel_o_ropa ||
                                  contenedor == UINT64_C(0x7609817572CBC302) || contenedor == UINT64_C(0xB306C013CE3D8240);
       especializacion_ligera_ = especializado ? (1u << 21) : 0u;
       return;
@@ -1847,7 +1849,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     // and hashing it again: D3D patches the same address again for another vertex declaration, and only the fetch
     // words change (three words checked kept the old vertex layout: the black spikes on Max).
     const size_t n = microcode_.size();
-    if (physical && entry && entry == vs_ && physical == vs_physical_ && n && n == vs_microcode_.size() &&
+    if (generacion_vs_ && entry == vs_ && physical == vs_physical_ && n && n == vs_microcode_.size() &&
         std::memcmp(microcode_.data(), vs_microcode_.data(), n * sizeof(uint32_t)) == 0) {
       return;
     }
@@ -1856,8 +1858,8 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     vs_microcode_ = microcode_;  // patched by D3D: the vertex input is read from here
     if (IsGlowShader(entry)) LogGlowFetches(entry);
     // The same microcode keeps its generation, so the renderer's per-generation caches stay valid.
-    const uint64_t key = XXH3_64bits(vs_microcode_.data(), vs_microcode_.size() * sizeof(uint32_t)) ^
-                         vs_microcode_.size();
+    vs_hash_ = XXH3_64bits(vs_microcode_.data(), n * sizeof(uint32_t));
+    const uint64_t key = vs_hash_ ^ n;
     auto [it, inserted] = vs_generations_.try_emplace(key, vs_generations_.size() + 1);
     generacion_vs_ = it->second;
   }
@@ -1877,7 +1879,13 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     static constexpr uint32_t kInfo[4] = {g::XE_GPU_REG_RB_COLOR_INFO, g::XE_GPU_REG_RB_COLOR1_INFO,
                                           g::XE_GPU_REG_RB_COLOR2_INFO, g::XE_GPU_REG_RB_COLOR3_INFO};
     for (uint32_t i = 0; i < 4; ++i) {
-      if ((mask >> (i * 4)) & 0xF) drawn_targets_[TargetKey(Register(kInfo[i]), pitch)] = frame_serial_;
+      if ((mask >> (i * 4)) & 0xF) {
+        const uint32_t key = TargetKey(Register(kInfo[i]), pitch);
+        if (last_drawn_target_[i] != key) {
+          drawn_targets_[key] = frame_serial_;
+          last_drawn_target_[i] = key;
+        }
+      }
     }
   }
 
@@ -2095,9 +2103,14 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     if (!vs_) {
       ++sin_vs_;
       {
-        const uint64_t key = XXH3_64bits(vs_microcode_.data(), vs_microcode_.size() * sizeof(uint32_t));
-        if (unknown_vs_skips_[key]++ == 0) {
-          unknown_vs_sample_[key] = fmt::format(
+        // The lifetime of a map element spans the run, including rehashes. Usually
+        // the same unrecognized VS accounts for nearly all skipped draws.
+        if (!last_skip_count_ || last_skip_hash_ != vs_hash_) {
+          last_skip_count_ = &unknown_vs_skips_[vs_hash_];
+          last_skip_hash_ = vs_hash_;
+        }
+        if ((*last_skip_count_)++ == 0) {
+          unknown_vs_sample_[vs_hash_] = fmt::format(
               "{} words, prim {} count {}, source {}, color0 {:08X} mask {:04X}, depth {:08X} control {:08X}, mode {}, "
               "msaa {}, PS n{}",
               vs_microcode_.size(), initiator & 0x3F, initiator >> 16, (initiator >> 6) & 0x3,
@@ -2108,7 +2121,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       // A real draw whose VS was not identified (not a Direct3D clear): which microcode, once each.
       if (!msaa && unknown_vs_logged_.size() < 16) {
-        const uint64_t key = XXH3_64bits(vs_microcode_.data(), vs_microcode_.size() * sizeof(uint32_t));
+        const uint64_t key = vs_hash_;
         if (unknown_vs_logged_.insert(key).second) {
           REXLOG_WARN("[gpu] draw skipped, VS not identified: microcode {:016X} ({} words, first {:08X} {:08X} "
                       "{:08X}), target c0 {:08X} pitch {}, PS n{}",
@@ -2378,8 +2391,10 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       request.generacion_encuadre = generacion_encuadre_;
     }
     const bool drawn = destinos_->Dibujar(request);
-    if (drawn && material_multitud_ && !depth_only)
+    if (drawn && material_multitud_ && !depth_only) {
       frame_.indices_multitud += initiator >> 16;
+      ++frame_.dibujos_multitud;
+    }
     if (post_sin_stencil) registers_[g::XE_GPU_REG_RB_DEPTHCONTROL] = saved_depthctl_post;
     if (post_sin_alpha) registers_[g::XE_GPU_REG_RB_COLORCONTROL] = saved_colorctl_post;
     if (color_sin_sesgo) registers_[rex::graphics::XE_GPU_REG_RB_COLOR_INFO] = color_info;
@@ -3390,7 +3405,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
 
   struct FrameState {
     uint64_t draws = 0;              // geometry draws in the frame being counted
-    uint64_t indices_multitud = 0;
+    uint64_t indices_multitud = 0, dibujos_multitud = 0;
     uint64_t predicated_skipped = 0;
   };
 
@@ -3457,8 +3472,15 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     if (first_swap_ == Clock::time_point{}) first_swap_ = now;
     const double ms = lod_swap_ == Clock::time_point{} ? 0.0 :
         std::chrono::duration<double, std::milli>(now - lod_swap_).count();
+    const double factor_previo = factor_detalle_;
     factor_detalle_ = lod_budget_.Update(ms, frame_.draws, frame_.indices_multitud,
                                         REXCVAR_GET(mp3_lod_adaptativo), mp3::menu::LodMultitud());
+    if (factor_previo != factor_detalle_ ||
+        (frame_.indices_multitud >= 400000 && now >= next_crowd_log_)) {
+      REXLOG_INFO("[detalle] crowd frame {}: {:.1f} ms, {} material draws, {} indices, adaptive {:.2f} -> {:.2f}",
+                  frame_serial_, ms, frame_.dibujos_multitud, frame_.indices_multitud, factor_previo, factor_detalle_);
+      next_crowd_log_ = now + std::chrono::seconds(5);
+    }
     lod_swap_ = now;
     last_frame_draws_ = frame_.draws;
     frame_ = {};
@@ -3746,10 +3768,13 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   uint32_t especializacion_ligera_ = 0;
   bool material_multitud_ = false;
   std::unordered_map<uint64_t, uint64_t> vs_generations_;
+  uint64_t vs_hash_ = XXH3_64bits(nullptr, 0);  // also covers draws before the first VS load
   uint64_t generacion_vs_ = 0, generacion_constantes_vs_ = 0, generacion_constantes_ps_ = 0;
   uint64_t generacion_fetch_ = 0, generacion_encuadre_ = 0;
   uint64_t geometria_ = 0, enviados_ = 0, sin_vs_ = 0, sin_ps_ = 0;
   std::unordered_map<uint64_t, uint64_t> unknown_vs_skips_;          // microcode hash -> draws skipped
+  uint64_t last_skip_hash_ = 0;
+  uint64_t* last_skip_count_ = nullptr;
   std::unordered_map<uint64_t, std::string> unknown_vs_sample_;      // one draw's state each
   std::array<uint64_t, 16> color_formats_{};
   std::array<uint64_t, 2> depth_formats_{};
@@ -3762,11 +3787,13 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   uint64_t frame_serial_ = 1;        // Swaps seen, for drawn_targets_
   // Color targets (EDRAM base, format, pitch) drawn into, with the frame they were last drawn in.
   std::unordered_map<uint32_t, uint64_t> drawn_targets_;
+  // TargetKey uses 30 bits. Reset these per-slot shortcuts on each swap.
+  std::array<uint32_t, 4> last_drawn_target_{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
   bool rect_shader_ready_ = false;
   uint32_t rect_buffer_ = 0;         // guest buffer with the rectangle lists made quads (ExpandRectList)
   uint32_t rect_buffer_size_ = 0;
   mp3::PedLodBudget lod_budget_;
-  Clock::time_point lod_swap_{};
+  Clock::time_point lod_swap_{}, next_crowd_log_{};
   uint64_t last_frame_draws_ = 0;   // geometry draws of the last finished frame
   uint32_t packet_trace_n_ = 0;     // [pm4] lines of the traced frame
   uint32_t queries_logged_ = 0;     // [query] lines

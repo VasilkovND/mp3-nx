@@ -1,0 +1,1031 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 00997cf..9d85ae0 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -492,6 +492,21 @@ class RenderDk final : public DestinosNativos {
+   void EdramPreparar(ImagenDk& vista, uint32_t filas, bool sin_borrados_ajenos = false);
+   // The view wrote its first `filas` rows (a clear, a pass): its tiles are its own.
+   void EdramReclamar(ImagenDk& vista, uint32_t filas, const float* borrado = nullptr);
++  // x360_edram_8bits_a_flotante: after an 8-bit color view's claim, its rows go to the 7e3 views of the same base,
++  // pitch and MSAA as values (RGBA8 -> RGBA16F), and their tiles are marked seen - the transfer EdramPreparar would
++  // make later, without waiting for it and without re-reading the 8-bit bits as 7e3.
++  void EdramLlevar8Bits(ImagenDk& vista, uint32_t filas);
++  // Why an 8-bit view's rows were not carried (no 7e3 destination, Copiar3D refused): one line per 10 s.
++  void EdramLlevar8BitsAviso(const ImagenDk& vista, const char* razon);
++  // 0320 v7: an 8-bit color target a post shader just drew on, copied into edram_posteado_ (RGBA8) by the COPY
++  // ENGINE - dkCmdBufCopyImage binds no targets, sets no state, invalidates nothing: the running pass and its
++  // recorded state survive unchanged (v6's Copiar3D snapshot rebound the pass's targets and re-began the pass around
++  // every post draw; its console run blackened everything, cutscenes included). Called right after the FIRST post
++  // draw of a post-begun pass (dibujos.cpp consumes edram_pase_post_ on success): the tonemap quad, the picture
++  // before the composite of the same pass buries it (v4's close-only snapshot ran at the resolve, after the
++  // composite). A snapshot that cannot be taken says why once per 10 s (v5's console run died silently). Returns
++  // whether the side image holds a new snapshot.
++  bool EdramSnapshotPost(ImagenDk& imagen, uint32_t filas, const char* origen);
+   bool EdramBorrarComo(const ImagenDk& origen, const TejaEdram& teja, ImagenDk& destino, uint32_t desde,
+                        uint32_t cuantas);
+   // The pass that ends claims the rows its draws wrote (EmpezarPase, Copiar).
+@@ -505,6 +520,49 @@ class RenderDk final : public DestinosNativos {
+   int32_t edram_shaders_ = 0;  // 0 not tried, 1 ready, -1 failed
+   uint64_t edram_transferencias_ = 0, edram_pixeles_ = 0, edram_sin_soporte_ = 0, edram_fotogramas_ = 0;
+   uint64_t edram_borrados_ = 0, edram_estencil_pasadas_ = 0;
++  uint64_t edram_llevados_8bits_ = 0;  // x360_edram_8bits_a_flotante: carries of an 8-bit view into the 7e3 ones
++  uint64_t edram_llevados_8bits_siguiente_ = 0, edram_llevados_8bits_aviso_siguiente_ = 0;  // their 10 s logs
++  bool edram_pase_post_ = false;
++  ImagenDk edram_posteado_{};  // 0320 v7: the first post draw's 8-bit output, RGBA8, copied by the copy engine right
++                               // after the draw; the install's Copiar3D makes the 8-bit -> float values, v1's
++                               // proven conversion direction
++  bool edram_posteado_valido_ = false;
++  uint64_t edram_posteado_fotograma_ = 0;  // the frame the snapshot was taken in: the install takes only this frame's
++  uint64_t edram_posteado_versiones_ = 0;  // snapshots taken (0320 v4)
++  uint64_t edram_posteado_siguiente_ = 0;  // the snapshot's own log and probes: once per 10 s (0320 v4)
++  // 0322: the scene resolve the tonemap reads (its fmt-26 sampler of screen width, remembered at the tonemap draw),
++  // presented directly at the frontal copy when x360_edram_instalar_escena is on. The port's tonemap draws have
++  // never written f0 (every probe since run 19; the folded quad and the fourth shader changed nothing), and the
++  // resolve's raw values are already 0..1 (0309's baked exp_previsto; the 2026-11-05 dumps: max 1.01-2.2, mean
++  // 0.19-0.28), so the frame presents the healthy lit scene - un-tonemapped, flat highlights, but real. Registers
++  // only at the draw; the copy runs at the frontal copy, between passes: no mid-pass footprint (0321's after-draw
++  // snapshot ended the menu's and bullet time's own post passes mid-frame and their following draws never ran -
++  // the black menu and the broken bullet time).
++  const ImagenDk* edram_escena_ = nullptr;
++  uint32_t edram_escena_ancho_ = 0, edram_escena_alto_ = 0;
++  uint64_t edram_escena_fotograma_ = 0;
++  // 0328: what f3 holds when the scene is installed (the FXAA's output, the lights, THE HUD) is snapshotted
++  // by the copy engine first, and the presenter draws it over the installed scene by its alpha - the picture of
++  // the best build (b168903196) with the interface back on top of it. x360_edram_interfaz turns the overlay off.
++  ImagenDk edram_ui_{};
++  uint64_t edram_ui_fotograma_ = 0;  // 0330: the layer is drawn only in the frame it was taken (the cutscenes)
++  // 0325: the game's own brightness (the tonemap's BrightnessSetting c130 = colour * x + y, dead with the
++  // tonemap itself) applied in the output ramp - the Settings slider works.
++  float edram_brillo_juego_[2] = {1.0f, 0.0f};
++  // 0329 (x360_edram_instalar_en_resolve): the resolve-install experiment. The tonemap draw also records its
++  // 8-bit target; that target's resolves install the scene before them (claimed, every one of them), the FXAA's
++  // draw arms the f3 image, and the ADDITIVE draws into it (the deferred light adds - the white and the
++  // accumulation of every earlier attempt: the skip was dead code, its arming sat behind the formato==0 gate the
++  // FXAA's f3 draw never passes) are skipped for the rest of the frame. The HUD after them is not additive.
++  ImagenDk* edram_escena_destino_ = nullptr;
++  uint32_t edram_escena_base_ = 0;  // ancho_/alto_ are the 0322 members above
++  ImagenDk* edram_escena_f3_ = nullptr;
++  uint64_t edram_escena_sin_luces_fotograma_ = 0;
++  uint64_t edram_luces_saltadas_ = 0, edram_luces_aviso_siguiente_ = 0;
++  uint64_t edram_tonema_entrada_siguiente_ = 0;  // 0331: the tonemap inputs probe, once per 10 s
++  ImagenDk edram_tonema_lejos_{};  // 0332: the constant far plane (1x1, 1.0) for x360_tonemap_profundidad_lejos
++  ImagenDk edram_tonema_mascara_{};  // 0343: the neutral effects mask (no flash, no exposure effect)
++  uint64_t edram_escena_bajo_fotograma_ = 0;  // 0335: the under-the-interface install, once a frame
+   std::set<uint64_t> edram_avisos_;
+   uint32_t edram_diag_encuadres_ = 0;
+   // The last depth resolve from each EDRAM base and pitch: the texture's address (CopiarProfundidad), for
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 6dadc32..fb88555 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -36,12 +36,21 @@
+ #include <rex/x360/deko/render.h>
+ 
+ REXCVAR_DECLARE(bool, nfsmw_dk_tiles_en_pantalla);
++REXCVAR_DECLARE(bool, x360_edram_8bits_a_flotante);  // edram.cpp (0320 v3)
++REXCVAR_DECLARE(bool, x360_edram_instalar_escena);  // edram.cpp (0322)
++REXCVAR_DECLARE(bool, x360_edram_instalar_en_resolve);  // edram.cpp (0329)
++REXCVAR_DECLARE(bool, x360_edram_escena_bajo_interfaz);  // edram.cpp (0335)
++REXCVAR_DECLARE(bool, x360_edram_interfaz);  // edram.cpp (0328)
+ REXCVAR_DEFINE_BOOL(x360_copias_sin_barrera, true, "X360",
+                     "Las copias en el motor 3D seguidas comparten una barrera si ninguna lee lo que otra escribio (los "
+                     "resolves del G-buffer); false = una barrera antes de cada una");
+ REXCVAR_DEFINE_BOOL(x360_resolve_16_fijo, true, "X360",
+                     "Una textura resuelta leida como k_16_16_16_16 o k_16_16 en coma fija con num_format fraccion se "
+                     "divide por 65535 (el resolve guarda el entero de 16 bits); como entero, tal cual");
++REXCVAR_DEFINE_DOUBLE(x360_resolve_7e3_8bits_div, 1.0, "X360",
++                    "Un resolve del EDRAM 7e3 (formato 12) hacia una textura de 8 bits divide entre esto antes del "
++                    "byte: la Xenos convierte el rango del 7e3 al presentarlo, el port lo recortaba y Max Payne 3 "
++                    "mostraba la escena HDR cruda (blanca) en vez del cuadro convertido. 1.0 = como antes (recorta)");
+ REXCVAR_DEFINE_BOOL(x360_resolve_exp_previsto, true, "X360",
+                     "Un resolve con exp bias se escribe ya escalado por el exp_adjust con que se leyo la textura la "
+                     "ultima vez, y esa lectura la muestrea directamente: Max Payne 3 resolvia su escena x2048 y cada "
+@@ -1548,7 +1557,107 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+   const bool a_frontal = copiar && REXCVAR_GET(x360_edram_frontal_sin_borrados) &&
+                          std::find(frontales_.begin(), frontales_.end(), destino_copia) != frontales_.end();
+   if (copiar && !reducida) {
++      // 0320 v7: the frontal copy installs the post snapshot (taken by the copy engine right after the tonemap's own
++      // draw, dibujos.cpp - the picture BEFORE the composite of the same pass buries it) into the 7e3 view it is
++      // about to resolve, as values - the last 8-bit writer no longer decides what the Swap shows. Only a snapshot
++      // of THIS frame: a stale side image must not paint a menu after gameplay (there is no 8-bit post draw there,
++      // v4.log's menu windows counted 0.0 installs).
++      if (a_frontal && REXCVAR_GET(x360_edram_8bits_a_flotante) && destino_render && !destino_render->profundidad &&
++          destino_render->edram_formato == 3 && edram_posteado_valido_ &&
++          edram_posteado_fotograma_ == fotograma_ &&
++          edram_posteado_.ancho == destino_render->ancho && edram_posteado_.alto == destino_render->alto) {
++        AntesDeCambiarDestino(nullptr);
++        if (Copiar3D(edram_posteado_, 0, 0, destino_render->ancho, destino_render->alto, *destino_render, 0, 0)) {
++          ++edram_llevados_8bits_;
++        }
++      }
++      // 0322: present the scene itself (x360_edram_instalar_escena). The port's tonemap draws have never written f0
++      // (every probe since run 19; the folded quad and the fourth shader changed nothing), and the scene resolve the
++      // tonemap reads is already 0..1 (0309's baked scale; the 2026-11-05 dumps: max 1.01-2.2, mean 0.19-0.28) - so
++      // the frontal copy presents the healthy lit scene, un-tonemapped (flat highlights) but real. Between passes,
++      // like the resolve itself: no mid-pass footprint.
++      // 0338: the crutch is the FALLBACK now - it fires only when the under-interface install did not (mp3_082's
++      // menu windows counted 1.0 of these WHILE the scene sat under the menu's text already: this, the frame's
++      // last write, buried both). The menu's chain runs through the same post bases as the gameplay - the base
++      // scoping of 0336/0337 was worthless.
++      // 0339: the crutch stands down when the under-interface install ran (the gameplay) AND when the tonemap
++      // itself drew this frame (mp3_082: the menu has NO FXAA - the under-interface arming never happens there -
++      // so 0338's demotion alone let the crutch fire as the primary and bury the menu's text; the menu's tonemap
++      // draws every frame, and its record stamps this frame). The crutch lives only for true gaps: frames with no
++      // post draw at all (streaming, loading), with a fresh record and an existing resolve.
++      // 0341: the CONVERGENCE - the crutch carries the GAMEPLAY (the FXAA drew this frame: the historically
++      // validated picture, the 0332-0334 era) and the GAPS (no tonemap record this frame, one fresh within 60);
++      // the menu (a record but no FXAA) is the f0 plant's. The under-interface install is retired from the
++      // gameplay path (never validated there - mp3_085: 2.x installs/frame plus its mid-pass plant broke the
++      // EDRAM cycle whole).
++      if (a_frontal && REXCVAR_GET(x360_edram_instalar_escena) && !REXCVAR_GET(x360_edram_instalar_en_resolve) &&
++          edram_escena_bajo_fotograma_ != fotograma_ &&
++          (edram_escena_sin_luces_fotograma_ == fotograma_ || edram_escena_fotograma_ != fotograma_) &&
++          edram_escena_fotograma_ + 60 >= fotograma_ &&
++          destino_render && !destino_render->profundidad &&
++          destino_render->edram_formato == 3 && edram_escena_ &&
++          edram_escena_->ancho == destino_render->ancho && edram_escena_->alto <= destino_render->alto) {
++        // 0328: what the target holds right now (the FXAA's output, the lights, THE HUD) is snapshotted by the
++        // copy engine before the replace - zero state touched - and the presenter draws it over the installed
++        // scene by its alpha (x360_edram_interfaz). The replace below is b168903196's, untouched.
++        if (REXCVAR_GET(x360_edram_interfaz) && destino_render->ancho && destino_render->alto) {
++          if (!edram_ui_.viva || edram_ui_.ancho != destino_render->ancho ||
++              edram_ui_.alto != destino_render->alto || edram_ui_.formato != destino_render->formato) {
++            DestruirImagen(edram_ui_);
++            CrearImagen(edram_ui_, DkImageType_2D, destino_render->formato, destino_render->ancho,
++                        destino_render->alto, 1, 1, DkImageFlags_UsageRender, "interfaz (snapshot 0328)");
++          }
++          if (edram_ui_.viva) {
++            AsegurarTrabajo();
++            MarcarGpu(kGpuCopias);
++            AntesDeTransferir();
++            DkImageView vista_fuente_ui{}, vista_destino_ui{};
++            dkImageViewDefaults(&vista_fuente_ui, &destino_render->imagen);
++            dkImageViewDefaults(&vista_destino_ui, &edram_ui_.imagen);
++            const DkImageRect rect_ui = {0, 0, 0, destino_render->ancho, destino_render->alto, 1};
++            dkCmdBufCopyImage(nucleo_.comandos(), &vista_fuente_ui, &rect_ui, &vista_destino_ui, &rect_ui, 0);
++            BarreraTransferencia();
++            transferencia_sin_barrera_ = false;
++            edram_ui_fotograma_ = fotograma_;  // 0330: drawn only in this frame
++          }
++        }
++        AntesDeCambiarDestino(nullptr);
++        if (Copiar3D(*edram_escena_, 0, 0, edram_escena_ancho_, edram_escena_alto_, *destino_render, 0, 0)) {
++          ++edram_llevados_8bits_;
++        }
++      }
+     EdramPreparar(*destino_render, uint32_t(y1), a_frontal);  // another view of these tiles may have drawn them since
++    // 0329 (x360_edram_instalar_en_resolve): the scene INTO the tonemap's own 8-bit target, before its resolve -
++    // every resolve of it (it resolves twice; the earlier once-a-frame latch fed the wrong one), the written rows
++    // claimed as its own. The game's chain then proceeds ON the scene: the FXAA smooths it, the additive light
++    // adds are skipped (dibujos.cpp, the arming that was dead code in every earlier attempt), the HUD is not
++    // additive and draws on top, the frontal copy presents the lot.
++    // 0340: this plant also carries the MENU (and every frame the under-interface install did not arm - the
++    // menu has no FXAA): its tonemap is dead, its background presents the wash, and its text draws into base
++    // 000's own buffer and composites over - so planting the scene at the tonemap target's LAST resolve (this
++    // runs after every f0 draw, the composite's included - its damage is overwritten) gives the menu its
++    // background back while its labels keep their own chain (mp3_084's dump frame: the f0 960 resolve ->
++    // 0654D000 is the last writer before the menu's post reads it).
++    // 0348: the f0 plant is the MENU's branch again (a record but no FXAA - 0341's gate, the menu-proven pair).
++    // In GAMEPLAY it whites the frame: its EdramReclamar makes the tiles look fresh from the 8-bit f0 view, and
++    // the next prepare TRANSFERS them into the 7e3 views AS BITS - the x2048 clip-white of the port's first
++    // week (the timeline: colors normal only with the AFTER-FXAA plant of 0345; white with every f0 plant since
++    // 0346; the user's bullet-time frame - a path that touches no planted tile - flashes the true colors).
++    if ((REXCVAR_GET(x360_edram_instalar_en_resolve) ||
++         (REXCVAR_GET(x360_edram_escena_bajo_interfaz) == false &&
++          edram_escena_sin_luces_fotograma_ != fotograma_ && edram_escena_fotograma_ == fotograma_)) &&
++        destino_render == edram_escena_destino_ && edram_escena_base_ &&
++        !destino_render->profundidad && destino_render->edram_formato == 0) {
++      if (const ImagenDk* escena = TexturaResuelta(edram_escena_base_, edram_escena_ancho_, edram_escena_alto_);
++          escena && escena->ancho == destino_render->ancho && escena->alto <= destino_render->alto) {
++        AntesDeCambiarDestino(nullptr);
++        if (Copiar3D(*escena, 0, 0, escena->ancho, escena->alto, *destino_render, 0, 0)) {
++          EdramReclamar(*destino_render, escena->alto, nullptr);
++          ++edram_llevados_8bits_;
++          edram_escena_bajo_fotograma_ = fotograma_;  // 0346: the "planted this frame" latch (the crutch demotes on it)
++        }
++      }
++    }
+   }
+   DkCmdBuf cmd = nucleo_.comandos();
+   if (copiar) {
+@@ -1677,6 +1786,13 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+           while (exp_previo > 0 && tope * std::ldexp(escala_exp, exp_previo) > 65504.0f) --exp_previo;
+         }
+       }
++      // 0313, x360_resolve_7e3_8bits_div: a 7e3 resolve into an 8-bit texture scales the 7e3 range into the byte
++      // instead of clipping it (the port clipped: the game's final copy showed the raw HDR scene, white).
++      float escala_8bits = std::ldexp(escala_exp, exp_previo);
++      if (const double div7e3 = REXCVAR_GET(x360_resolve_7e3_8bits_div); div7e3 > 1.0 && formato_color == 12 &&
++          resuelta->imagen.formato == DkImageFormat_RGBA8_Unorm && !se_lee && !encoger) {
++        escala_8bits = float(escala_8bits / div7e3);
++      }
+       if (frontal && uint32_t(x0) < destino_render->ancho && ancho && alto) {
+         if (frontal_.pendiente && frontal_.base != base_resuelta) {
+           MaterializarFrontal();
+@@ -1749,7 +1865,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+                                      resuelta->imagen, dx, dy, nullptr,
+                                      formato_color == 3 || formato_color == 12 ||
+                                          (formato_color == 14 && REXCVAR_GET(x360_f14_sanear)),
+-                                     std::ldexp(escala_exp, exp_previo),
++                                     escala_8bits,
+                       // k_32_FLOAT: only NaN, infinities and negatives out. Capped at 7e3's 31.875 (run39), a bright
+                       // scene's luminance (up to 63 and more) read low, the exposure came out too high and the frame
+                       // bleached.
+@@ -2674,6 +2790,7 @@ void RenderDk::RecalcularRampa() {
+   for (uint32_t i = 0; i < 256; ++i) {
+     for (uint32_t c = 0; c < 3; ++c) {
+       float x = float(rampa_juego_[i][c] & 0x3FF) / 1023.0f;
++      x = x * edram_brillo_juego_[0] + edram_brillo_juego_[1];  // the game's own brightness (0325)
+       if (p.activo) {
+         x += c == 0 ? p.temperatura * 0.10f : c == 2 ? -p.temperatura * 0.10f : 0.0f;
+         x += p.brillo;
+@@ -2850,6 +2967,20 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(ranura_tabla, 0));
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++  // 0328: the interface layer (what f3 held when the scene was installed) over the picture, by its alpha, through
++  // the same ramp - it was never ramped, and its alpha is the UI's own coverage.
++  if (edram_ui_.viva && edram_ui_fotograma_ == fotograma_ && REXCVAR_GET(x360_edram_interfaz)) {
++    const uint32_t ranura_ui = VistaDe(edram_ui_, 0x688 /* RGBA */, 0x688);
++    DkBlendState mezcla_ui;
++    dkBlendStateDefaults(&mezcla_ui);
++    mezcla_ui.srcColorBlendFactor = DkBlendFactor_SrcAlpha;
++    mezcla_ui.dstColorBlendFactor = DkBlendFactor_InvSrcAlpha;
++    mezcla_ui.srcAlphaBlendFactor = DkBlendFactor_One;
++    mezcla_ui.dstAlphaBlendFactor = DkBlendFactor_Zero;
++    dkCmdBufBindBlendState(cmd, 0, &mezcla_ui);
++    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura_ui, 0));
++    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++  }
+   OlvidarEstado();
+   return true;
+ }
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 823ec8d..d87fbb7 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -41,6 +41,14 @@ REXCVAR_DEFINE_INT32(x360_vs_codigo_max_kb, 256, "X360",
+                      "Los dibujos con un vertex shader de mas KB de codigo compilado no se graban (los que el compilador "
+                      "desborda: segundos por dibujo); 0 = todos");
+ REXCVAR_DECLARE(bool, x360_volcado_en_vivo);  // destinos.cpp
++REXCVAR_DECLARE(bool, x360_traza_fetch_escalado);  // texturas.cpp (0312)
++REXCVAR_DECLARE(bool, x360_edram_8bits_a_flotante);  // edram.cpp (0320)
++REXCVAR_DECLARE(bool, x360_edram_instalar_escena);  // edram.cpp (0322)
++REXCVAR_DECLARE(bool, x360_edram_instalar_en_resolve);  // edram.cpp (0329)
++REXCVAR_DECLARE(bool, x360_tonemap_profundidad_lejos);  // edram.cpp (0332)
++REXCVAR_DECLARE(bool, x360_tonemap_mascara_neutra);  // edram.cpp (0343)
++REXCVAR_DECLARE(bool, x360_edram_escena_bajo_interfaz);  // edram.cpp (0335)
++REXCVAR_DECLARE(bool, x360_edram_interfaz);  // edram.cpp (0328)
+ REXCVAR_DEFINE_BOOL(x360_edram_saltar_muertas, true, "X360",
+                     "Un pase cuyo primer dibujo pinta todos sus destinos de color enteros y opacos (un cuadrado a "
+                     "pantalla completa sin mezcla, prueba ni descarte) no recibe lo que otras vistas tienen en esas "
+@@ -1344,6 +1352,28 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     hay_destino = true;
+   }
+   const uint32_t control_profundidad = r[gr::XE_GPU_REG_RB_DEPTHCONTROL];
++  // 0330: with the interface layer on, the FXAA writes RGB only (its oC0.w is a luma - as f3's alpha it made
++  // the layer a near-opaque veil): after the game's own clears, the alpha that is left when the HUD has drawn is
++  // the UI's own coverage, and the presenter blends the layer by exactly that.
++  if (REXCVAR_GET(x360_edram_interfaz) && p.ps &&
++      p.ps->huella_contenedor == UINT64_C(0x8D42760B0383C0D8) &&
++      ((r[gr::XE_GPU_REG_RB_COLOR_INFO] >> 16) & 0xF) == 3) {
++    mascaras &= 0x7777;  // the alpha bit off every target (this draw's own bind, before it is recorded)
++  }
++  // 0329: while the resolve-install is on, the ADDITIVE draws into the FXAA's image (the deferred light adds,
++  // blend 0706) are skipped - tuned for the tonemapped base, on the scene they blow out and accumulate. The HUD
++  // that follows them is not additive and draws.
++  if ((REXCVAR_GET(x360_edram_escena_bajo_interfaz) || REXCVAR_GET(x360_edram_instalar_en_resolve) ||
++       REXCVAR_GET(x360_edram_instalar_escena) || REXCVAR_GET(x360_edram_interfaz)) && edram_escena_f3_ &&
++      edram_escena_sin_luces_fotograma_ == fotograma_ && imagenes_pase_[0] == edram_escena_f3_ &&
++      (r[kMezcla[0]] & 0x1FFF1FFF) == 0x07060706) {
++    ++edram_luces_saltadas_;
++    if (deko::AhoraNs() >= edram_luces_aviso_siguiente_) {
++      edram_luces_aviso_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++      REXLOG_INFO("[edram] luz aditiva saltada tras el FXAA ({} en total)", edram_luces_saltadas_);
++    }
++    { if (diag) REXLOG_INFO("[diag-ps] luz aditiva sale: la escena esta instalada"); return true; }
++  }
+   // Draws that cannot change a pixel (nfsmw_nativo_saltar_invisibles; the Vulkan backend explains both cases).
+   const bool saltar_invisibles = REXCVAR_GET(nfsmw_nativo_saltar_invisibles);  // read each time: the game can switch it (ds2 safe mode)
+   if (saltar_invisibles && mascaras) {
+@@ -1554,6 +1584,82 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+                    uint32_t(necesarios)};
+     bytes_vertices += (uint32_t(necesarios) + 15) & ~15u;
+   }
++  // 0317: the tonemap quad's own vertex binding at draw time. The spikes and the quad's noise survived every
++  // shader/container fix, so the suspect left is the vertex DATA binding: what the six fetch words of each vertex
++  // stream's fetch constant hold at the draw (the two of its own stream and the whole block they live in) and what
++  // the first 64 guest bytes at the stream base it will be uploaded from are. One line per tonemap pixel shader,
++  // throttled to one per 10 s: garbage bytes at a right base = the words (or the memory behind them) are stale;
++  // right bytes at a wrong base = the words point elsewhere; right words and bytes = the binding is clean and the
++  // layout or the upload is left. Settles it in one run.
++  if (ps && !entrada->enlaces.empty() && p.vs) {
++    static const uint64_t kTonemapas[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                           UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
++    uint32_t tonemap = 4;
++    for (uint32_t t = 0; t < 4; ++t) {
++      if (ps->huella_contenedor == kTonemapas[t]) {
++        tonemap = t;
++      }
++    }
++    static uint64_t siguiente[4] = {};
++    const uint64_t ahora = deko::AhoraNs();
++    if (tonemap < 4 && ahora >= siguiente[tonemap]) {
++      siguiente[tonemap] = ahora + uint64_t(10) * 1000000000ull;
++      std::string linea = fmt::format("[verts-tonemap] PS n{} VS n{} fuente {} tipo {} cuenta {} vertices {} vmin {} "
++                                      "vmax {}:",
++                                      ps->numero, p.vs->numero, fuente, tipo, cuenta, vertices, vmin, vmax);
++      for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
++        const EntradaVerticesDk::Enlace& enlace = entrada->enlaces[b];
++        const uint32_t* bloque = r + kRegFetch + (enlace.ranura / 3) * 6;
++        const uint32_t* d = bloque + (enlace.ranura % 3) * 2;
++        linea += fmt::format(" | slot {}.{} zancada {} bytes {} orden {} d {:08X} {:08X} bloque {:08X} {:08X} {:08X} "
++                             "{:08X} {:08X} {:08X} huesped",
++                             enlace.ranura / 3, enlace.ranura % 3, enlace.zancada, origenes[b].bytes,
++                             uint32_t(origenes[b].orden), d[0], d[1], bloque[0], bloque[1], bloque[2], bloque[3],
++                             bloque[4], bloque[5]);
++        for (uint32_t i = 0; i < 64 && i < origenes[b].bytes; ++i) {
++          linea += fmt::format(" {:02X}", origenes[b].datos[i]);
++        }
++      }
++      // 0334: the draw's geometry state - the scissor, the viewport and the window offset, never logged, and the
++      // dead frames have everything else clean (inputs probed sane, the quad folded, the depth far-substituted):
++      // if the scissor or the viewport degenerate in exactly the frames the tonemap dies, that is the killer.
++      const uint32_t tl_f = r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
++      const uint32_t br_f = r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
++      linea += fmt::format(" || tijera ({},{})-({},{}) ventana {:08X} vpt {} {} {} {}",
++                           tl_f & 0x3FFF, (tl_f >> 16) & 0x3FFF, br_f & 0x3FFF, (br_f >> 16) & 0x3FFF,
++                           r[gr::XE_GPU_REG_PA_SC_WINDOW_OFFSET],
++                           r[gr::XE_GPU_REG_PA_CL_VPORT_XSCALE] & 0xFFFFFFFFu,
++                           r[gr::XE_GPU_REG_PA_CL_VPORT_YSCALE] & 0xFFFFFFFFu,
++                           r[gr::XE_GPU_REG_PA_CL_VPORT_XOFFSET] & 0xFFFFFFFFu,
++                           r[gr::XE_GPU_REG_PA_CL_VPORT_YOFFSET] & 0xFFFFFFFFu);
++      REXLOG_INFO("{}", linea);
++    }
++  }
++  // 0342: the EFFECTS MASK quad's vertex colour, once per 10 s. The mask (base 330 -> 07367000) is ONE quad
++  // (prim 6, a colour pass-through pixel shader: oC0 = the vertex colour) over a zero clear - the game encodes
++  // its effect state (the flash channel G among them) in VERTEX DATA, and the tonemap reads the mask first:
++  // G=00 (full flash) is the near-black "dead" output of the whole saga, G=FF the frames it drew the picture.
++  // The colour bytes at the draw decide: sane bytes + a wrong mask = the reading path (the fold's colour
++  // attribute); wrong bytes = the game's own state.
++  if (p.vs && entrada && !entrada->enlaces.empty() && ((r[gr::XE_GPU_REG_RB_COLOR_INFO] & 0xFFF) == 0x330) &&
++      ((r[gr::XE_GPU_REG_RB_COLOR_INFO] >> 16) & 0xF) == 0) {
++    static uint64_t mascara_siguiente_ = 0;
++    if (deko::AhoraNs() >= mascara_siguiente_) {
++      mascara_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++      std::string linea_m = fmt::format("[verts-mascara] VS n{} PS n{}:", p.vs->numero, p.ps ? p.ps->numero : -1);
++      for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
++        const EntradaVerticesDk::Enlace& enlace = entrada->enlaces[b];
++        const uint32_t* bloque = r + kRegFetch + (enlace.ranura / 3) * 6;
++        const uint32_t* d = bloque + (enlace.ranura % 3) * 2;
++        linea_m += fmt::format(" | slot {}.{} zancada {} bytes {} d {:08X} {:08X} huesped", enlace.ranura / 3,
++                               enlace.ranura % 3, enlace.zancada, origenes[b].bytes, d[0], d[1]);
++        for (uint32_t i = 0; i < 48 && i < origenes[b].bytes; ++i) {
++          linea_m += fmt::format(" {:02X}", origenes[b].datos[i]);
++        }
++      }
++      REXLOG_INFO("{}", linea_m);
++    }
++  }
+ 
+   cortar_etapa(0);
+   // --- Textures and samplers (they may move on to the next work slot: before anything this draw records)
+@@ -1601,6 +1707,34 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         continue;
+       }
+       const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
++      // 0312, x360_traza_fetch_escalado: which pixel shader and slot reads which texture with which scale, before the
++      // fetch cache hides it. The scene and the bloom chain mix exp_adjust -11 and -13 reads of one resolved address;
++      // the draw that reads it four times brighter than the game meant is what whitens lit textures, and only the
++      // shader's number tells the two apart.
++      if ([] { static const bool traza_ = REXCVAR_GET(x360_traza_fetch_escalado); return traza_; }()) {
++        // 0316: every distinct (PS, slot, base, fmt, signos) - the tonemap's guest sampler (its HHSampler, slot 13,
++        // has exp_adjust 0 and no signs, so no filter may hide it). The map grows with the real texture set only.
++        static std::unordered_map<uint64_t, uint32_t> vistas_dibujo_;
++        // 0316: this trace stops after 512 lines too (the map with it: streaming textures brought a new key per
++        // frame, and every key relogged every 300 frames).
++        static uint32_t escritas_dibujo_ = 0;
++        if (escritas_dibujo_ < 512) {
++        const int32_t fexp = int32_t(fetch[3] << 13) >> 26;
++        const uint32_t fsignos = (fetch[0] >> 2) & 0xFF;
++        const uint64_t clave = (uint64_t(ps->numero & 0xFFF) << 48) | (uint64_t(sampler.registro) << 44) |
++                               (uint64_t(uint32_t(fexp + 64) & 0x7F) << 37) | (uint64_t(fetch[3] & 0x1) << 36) |
++                               (uint64_t(fsignos) << 28) | (uint64_t((fetch[1] >> 12) & 0xFFFFF)) | (fetch[1] & 0x3F);
++        const auto [it_dibujo, nueva_dibujo] = vistas_dibujo_.try_emplace(clave, 0);
++        if (nueva_dibujo || fotograma_ - it_dibujo->second >= 300) {
++          it_dibujo->second = fotograma_;
++          ++escritas_dibujo_;
++          REXLOG_INFO("[traza-fetch] PS n{} slot {}: base {:08X} {}x{} fmt {} exp_adjust {} num_format {} signos {:02X}",
++                      ps->numero, sampler.registro, (fetch[1] >> 12) << 12, (fetch[2] & 0x1FFF) + 1,
++                      ((fetch[2] >> 13) & 0x1FFF) + 1, fetch[1] & 0x3F, fexp,
++                      (fetch[3] & 0x1) ? "integer" : "fraction", fsignos);
++        }
++        }
++      }
+       CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
+       if (!(fotograma_ <= cache.valido_hasta && cache.generacion == generacion_texturas_ &&
+             std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0)) {
+@@ -1623,7 +1757,71 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
+       }
+       valido_minimo = std::min(valido_minimo, cache.valido_hasta);
+-      const DkResHandle h = dkMakeTextureHandle(cache.ranura, cache.sampler);
++      // 0332, x360_tonemap_profundidad_lejos: the tonemaps' depth fetch reads an all-zero resolve in the frames
++      // they draw (0331's probes: every other input sane, the depth 00000000 - the DoF math on it is the one
++      // live suspect for the output's zero). A constant far plane (1x1, 1.0) is bound in its place: the DoF sees
++      // everything in focus and the tonemap draws. The tonemaps only - the composite's own depth read is not
++      // touched.
++      bool lejos = false;
++      bool mascara_neutra = false;
++      if (REXCVAR_GET(x360_tonemap_mascara_neutra) && sampler.registro < 16 &&
++          (fetch[1] & 0x3F) == 6 && ((fetch[2] & 0x1FFF) + 1) == 128 && (((fetch[2] >> 13) & 0x1FFF) + 1) == 128) {
++        static const uint64_t kTonemapasMascara[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                                      UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
++        for (uint64_t huella_m : kTonemapasMascara) {
++          if (ps && ps->huella_contenedor == huella_m) mascara_neutra = true;
++        }
++      }
++      if (mascara_neutra && !edram_tonema_mascara_.viva) {
++        if (CrearImagen(edram_tonema_mascara_, DkImageType_2D, DkImageFormat_RGBA8_Unorm, 1, 1, 1, 1, 0,
++                        "mascara neutra (0343)")) {
++          const deko::Subida datos_m = Reservar(4, 4);
++          if (datos_m) {
++            const uint8_t pix_m[4] = {0x00, 0xFF, 0x83, 0xFF};  // no exposure effect, NO FLASH, the good frames' B
++            std::memcpy(datos_m.cpu, pix_m, sizeof(pix_m));
++            DkImageView vista_mascara;
++            dkImageViewDefaults(&vista_mascara, &edram_tonema_mascara_.imagen);
++            const DkCopyBuf desde_m = {datos_m.gpu, 4, 4};
++            const DkImageRect rect_m = {0, 0, 0, 1, 1, 1};
++            dkCmdBufCopyBufferToImage(nucleo_.ComandosPrevios(), &desde_m, &vista_mascara, &rect_m, 0);
++          }
++        }
++      }
++      if (REXCVAR_GET(x360_tonemap_profundidad_lejos) && sampler.registro < 16 && imagenes_pase_[0] &&
++          imagenes_pase_[0]->edram_base != 0) {  // 0336: base 000 is the menu/cutscene home - their chain untouched
++        static const uint64_t kTonemapasLejos[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                                    UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
++        const uint32_t fmt_f = fetch[1] & 0x3F;
++        if ((fmt_f == 22 || fmt_f == 23) &&
++            (ps->huella_contenedor == kTonemapasLejos[0] || ps->huella_contenedor == kTonemapasLejos[1] ||
++             ps->huella_contenedor == kTonemapasLejos[2] || ps->huella_contenedor == kTonemapasLejos[3])) {
++          lejos = true;
++        }
++      }
++      if (lejos && !edram_tonema_lejos_.viva) {
++        if (CrearImagen(edram_tonema_lejos_, DkImageType_2D, DkImageFormat_RGBA16_Float, 1, 1, 1, 1, 0,
++                        "tonemap lejos (0332)")) {
++          const deko::Subida datos = Reservar(8, 8);
++          if (datos) {
++            const uint16_t uno = 0x3C00;  // half(1.0)
++            uint16_t pix[4] = {uno, uno, uno, uno};
++            std::memcpy(datos.cpu, pix, sizeof(pix));
++            DkImageView vista_lejos;
++            dkImageViewDefaults(&vista_lejos, &edram_tonema_lejos_.imagen);
++            const DkCopyBuf desde = {datos.gpu, 8, 8};
++            const DkImageRect rect_lejos = {0, 0, 0, 1, 1, 1};
++            dkCmdBufCopyBufferToImage(nucleo_.ComandosPrevios(), &desde, &vista_lejos, &rect_lejos, 0);
++          }
++        }
++      }
++      const bool sustituida_m = mascara_neutra && edram_tonema_mascara_.viva;
++      const uint32_t ranura_final = sustituida_m ? VistaDe(edram_tonema_mascara_, 0x688, 0x688)
++                                    : lejos && edram_tonema_lejos_.viva
++                                        ? VistaDe(edram_tonema_lejos_, 0x688 /* RGBA */, 0x688)
++                                        : cache.ranura;
++      const uint32_t ancho_final = (sustituida_m || lejos) ? 1u : cache.ancho;
++      const uint32_t alto_final = (sustituida_m || lejos) ? 1u : cache.alto;
++      const DkResHandle h = dkMakeTextureHandle(ranura_final, cache.sampler);
+       if (!tex0_ancho) {
+         tex0_ancho = cache.ancho;
+         tex0_alto = cache.alto;
+@@ -1755,11 +1953,30 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     g_.pase_valido = false;
+     ++pases_ampliados_;
+   }
++  // 0320: the pass about to begin draws with one of the frame's post shaders - its 8-bit writes are the finished
++  // picture that must reach the 7e3 views (EdramCerrarPase gates EdramLlevar8Bits on edram_pase_post_; composites
++  // and clears must not bury the lit scene). The flag is set AFTER EmpezarPase, not before it: EmpezarPase first
++  // closes the previous pass, and that close consumes and resets a flag set before it - the tonemap's own carry
++  // never fired and the pass before each post pass carried in its stead.
++  bool pase_post = false;
++  if (ps) {
++    // The rooftop's own gameplay tonemap (mp3_065's dump frame: the 198/f0 pitch-960 quad with the tonemap's five
++    // samplers ran ps_009b4466c815681b, a FOURTH - every list had the club's 6671/FE22, the cutscenes' CD94 and
++    // the FXAA). Its frames set no pase_post, snapshotted nothing and installed nothing: the Swap presented the
++    // game's raw 8-bit copy (the white wash) while the CD94 windows installed an empty snapshot (the black).
++    static const uint64_t kPost[5] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                      UINT64_C(0xCD9469857A0C532A), UINT64_C(0x8D42760B0383C0D8),
++                                      UINT64_C(0x009B4466C815681B)};
++    for (uint64_t huella : kPost) {
++      if (ps->huella_contenedor == huella) pase_post = true;
++    }
++  }
+   if (!g_.pase_valido || std::memcmp(g_.pase, claves, sizeof(claves)) != 0) {
+     filas_pase_pedidas_ = fondo_tijera;
+     if (!EmpezarPase(claves, pitch)) {
+       return false;
+     }
++    edram_pase_post_ = pase_post;  // describes the pass that just began; its close consumes it
+     // A 1x pass whose 8-bit color target (by the registers: its pixel shader may write only oDepth) lies on the depth
+     // target's base: the game writes the depth back from a texture (edram.cpp, EdramZPorColor). Done from the depth
+     // resolve itself; the pass's own draws are not recorded (what they would write is that, through texture formats the
+@@ -1804,6 +2021,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     if (!EmpezarPase(claves, pitch)) {
+       return false;
+     }
++    edram_pase_post_ = pase_post;  // the rebind closed and began the same pass again
+   }
+   DkCmdBuf cmd = nucleo_.comandos();
+ 
+@@ -2545,6 +2763,34 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+                                                      sombra_ps_.data(), bloque_ps_cubierto_, bytes_ps, empujes_);
+           bloque_ps_cubierto_ = bytes_ps;
+         }
++        // 0318/0319: the tonemap's pixel UBO as it really went up (the shadow the differential path keeps) against
++        // the register file, at the registers the game's constant table names (the c-numbers of [exposicion]). 0318
++        // read neither: it divided kRegConstantesPs (already a word index, 0x4400) by four, so the register half read
++        // ordinary registers at 0x1100+n, and it indexed the shadow by word, so the shadow half read register n/4's
++        // cell - a cell of the block every pixel shader of the work shares, which swings between other shaders'
++        // values (-309, 27, 0...) without the tonemap's own constants ever being wrong. The same cell on both sides
++        // now: a difference is the upload, a match exonerates it and the compiled variant is left.
++        {
++          static const uint64_t kTm[3] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                          UINT64_C(0xCD9469857A0C532A)};
++          bool es_tm = ps && (ps->huella_contenedor == kTm[0] || ps->huella_contenedor == kTm[1] ||
++                              ps->huella_contenedor == kTm[2]);
++          if (es_tm) {
++            static uint64_t siguiente_ubo = 0;
++            const uint64_t ahora_ubo = deko::AhoraNs();
++            if (ahora_ubo >= siguiente_ubo) {
++              siguiente_ubo = ahora_ubo + 10000000000ull;
++              static constexpr uint32_t kRegistrosTm[12] = {88, 130, 137, 138, 139, 142, 146, 147, 250, 251, 252, 253};
++              std::string linea_ubo = fmt::format("[ubo-tonemap] PS n{}", ps->numero);
++              for (uint32_t registro : kRegistrosTm) {
++                if (registro * 16 + 16 > bytes_ps) continue;
++                linea_ubo += fmt::format(" c{} {:08X}/{:08X}", registro,
++                                         r[kRegConstantesPs + registro * 4], sombra_ps_[registro * 4]);
++              }
++              REXLOG_INFO("{}", linea_ubo);
++            }
++          }
++        }
+       }
+       registros_empujados_ += EmpujarDiferencias(cmd, bloque_compartidas_, kBloqueCompartidas, compartidas,
+                                                  sombra_compartidas_.data(), 0, sizeof(compartidas), empujes_);
+@@ -2762,6 +3008,138 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         }
+       }
+     }
++    // 0320 v7: the FIRST post draw of a post-begun pass into an 8-bit color target is the finished picture -
++    // snapshot it NOW, with the copy engine, WITHOUT touching the pass. The tonemap's pass closes only at the f0
++    // resolve, AFTER the composite of the same pass (identical claves; the no-VS probes between them are rejected
++    // before the claves check, so they never close it) - v4's close-only snapshot installed what the composite left
++    // (black gameplay, the install counting 1.0/frame), and the tonemap's own output IS the picture (v1: colored
++    // exactly when it was the last 8-bit writer). One snapshot per post pass: the flag is consumed on success, so
++    // the pass's later post draws (the cutscene effect chain) and the shared close cannot overwrite it, and the
++    // install only takes a snapshot of THIS frame (a stale side image must not paint a menu after gameplay). The
++    // copy engine binds no targets and sets no state: g_ and the pass stay valid, no re-begin - v6 rebound and
++    // re-began the pass around its snapshots and its console run blackened even the cutscenes v4 had colored.
++    // 0322: remember the scene the tonemap reads - its fmt-26 (k_16_16_16_16) sampler of screen width (the bloom
++    // tiles are fmt 26 too, but small) - to present it at the frontal copy (x360_edram_instalar_escena, destinos.cpp).
++    // Registers are read here and nothing else: no mid-pass footprint (0321's after-draw snapshot ended the menu's
++    // and bullet time's own post passes mid-frame and their following draws never ran - the black menu).
++    // 0329: the FXAA's own draw arms its target - its OWN block, not behind the scene-record gate (the dead-code
++    // bug of every earlier attempt: the arming sat where the FXAA's f3 draw never passes, so the light skip never
++    // fired and the lights ran free on the installed scene - the white, the accumulation).
++    if (ps && edram_pase_post_ &&
++        (REXCVAR_GET(x360_edram_escena_bajo_interfaz) || REXCVAR_GET(x360_edram_instalar_en_resolve) ||
++         REXCVAR_GET(x360_edram_instalar_escena)) && EdramActiva() &&
++        imagenes_pase_[0] && !imagenes_pase_[0]->profundidad && imagenes_pase_[0]->edram_formato == 3 &&
++        ps->huella_contenedor == UINT64_C(0x8D42760B0383C0D8)) {
++      edram_escena_f3_ = imagenes_pase_[0];
++      edram_escena_sin_luces_fotograma_ = fotograma_;
++      // 0335, x360_edram_escena_bajo_interfaz: the scene is copied INTO the FXAA's own target right after its
++      // draw, by the COPY ENGINE (the v7 snapshot's proven dance: the pass ends, the image copies, the barrier
++      // returns - no targets, no state, the draws after it run, as the composite proved after v7's snapshots).
++      // The HUD and the light adds draw AFTER the FXAA, in this same pass: they land ON the scene, inside the
++      // game's own chain, and the frontal crutch stays as the fallback for frames without an FXAA draw.
++      if (REXCVAR_GET(x360_edram_escena_bajo_interfaz) && edram_escena_base_ && edram_escena_destino_ &&
++          edram_escena_destino_->edram_base != 0 &&  // 0336: never on the menu's base
++          edram_escena_f3_->edram_base == edram_escena_destino_->edram_base &&
++          edram_escena_f3_->formato == DkImageFormat_RGBA16_Float &&
++          edram_escena_bajo_fotograma_ != fotograma_) {
++        if (const ImagenDk* escena_bajo = TexturaResuelta(edram_escena_base_, edram_escena_ancho_, edram_escena_alto_);
++            escena_bajo && escena_bajo->formato == DkImageFormat_RGBA16_Float &&
++            escena_bajo->ancho == edram_escena_f3_->ancho && escena_bajo->alto <= edram_escena_f3_->alto) {
++          const uint32_t filas_bajo = escena_bajo->alto;
++          AsegurarTrabajo();
++          MarcarGpu(kGpuCopias);
++          PerfilCopia("escena bajo el interfaz", escena_bajo, edram_escena_f3_, escena_bajo->ancho, filas_bajo);
++          AntesDeTransferir();
++          DkImageView vista_escena_bajo{}, vista_f3_bajo{};
++          dkImageViewDefaults(&vista_escena_bajo, &escena_bajo->imagen);
++          dkImageViewDefaults(&vista_f3_bajo, &edram_escena_f3_->imagen);
++          const DkImageRect rect_bajo = {0, 0, 0, escena_bajo->ancho, filas_bajo, 1};
++          dkCmdBufCopyImage(nucleo_.comandos(), &vista_escena_bajo, &rect_bajo, &vista_f3_bajo, &rect_bajo, 0);
++          BarreraTransferencia();
++          transferencia_sin_barrera_ = false;
++          EdramReclamar(*edram_escena_f3_, filas_bajo, nullptr);
++          edram_escena_bajo_fotograma_ = fotograma_;
++        }
++      }
++    }
++    if (ps && edram_pase_post_ && EdramActiva()) {  // 0344: the record/probes run regardless of the presentation cvars
++      static const uint64_t kPostEscena[5] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                              UINT64_C(0xCD9469857A0C532A), UINT64_C(0x8D42760B0383C0D8),
++                                              UINT64_C(0x009B4466C815681B)};
++      for (uint64_t huella : kPostEscena) {
++        if (ps->huella_contenedor != huella) continue;
++        for (const SamplerShader& s : ps->samplers) {
++          if (s.registro >= 16) continue;
++          const uint32_t* f = r + kRegFetch + uint32_t(s.registro) * 6;
++          if ((f[1] & 0x3F) != 26) continue;  // k_16_16_16_16
++          const uint32_t ancho = (f[2] & 0x1FFF) + 1;
++          if (ancho < 512) continue;  // the half-res and bloom resolves are fmt 26 as well, but narrow
++          edram_escena_destino_ = imagenes_pase_[0];  // 0329: its resolves install the scene (instalar_en_resolve)
++          edram_escena_base_ = (f[1] & ~0xFFFu) & 0x1FFFFFFF;
++          edram_escena_ = TexturaResuelta((f[1] & ~0xFFFu) & 0x1FFFFFFF, ancho, ((f[2] >> 13) & 0x1FFF) + 1);
++          edram_escena_ancho_ = ancho;
++          edram_escena_alto_ = ((f[2] >> 13) & 0x1FFF) + 1;
++          edram_escena_fotograma_ = fotograma_;
++          // 0331: the tonemap's own inputs at its draw - the output probes have read zero since run 19, and every
++          // gate around the draw is clean; three texels of every resolved sampler, once per 10 s. Inputs sane with
++          // a zero output names the rasterization; garbage inputs name the fetch path (the scaled fetches are the
++          // tonemap's alone among the post quads; the DoF also reads the depth).
++          if (deko::AhoraNs() >= edram_tonema_entrada_siguiente_) {
++            edram_tonema_entrada_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++            static constexpr float kPuntosEntrada[3][2] = {{0.5f, 0.5f}, {0.25f, 0.75f}, {0.75f, 0.3f}};
++            for (const SamplerShader& m : ps->samplers) {
++              if (m.registro >= 16) continue;
++              const uint32_t* fm = r + kRegFetch + uint32_t(m.registro) * 6;
++              const uint32_t ancho_m = (fm[2] & 0x1FFF) + 1, alto_m = ((fm[2] >> 13) & 0x1FFF) + 1;
++              const uint32_t base_m = (fm[1] & ~0xFFFu) & 0x1FFFFFFF;
++              if (const ImagenDk* t = TexturaResuelta(base_m, ancho_m, alto_m)) {
++                for (const auto& pt : kPuntosEntrada) {
++                  SondarTexel(*t, uint32_t(float(t->ancho) * pt[0]), uint32_t(float(t->alto) * pt[1]),
++                              fmt::format("tonemap entrada slot {} base {:08X} ({},{})", m.registro, base_m,
++                                          uint32_t(float(t->ancho) * pt[0]), uint32_t(float(t->alto) * pt[1])));
++                }
++              } else {
++                REXLOG_INFO("[edram-diag] tonemap entrada slot {} base {:08X}: sin textura resuelta", m.registro, base_m);
++              }
++            }
++          }
++          // The game's brightness (BrightnessSetting c130: colour * x + y), applied in the output ramp while
++          // the tonemap that would apply it draws nothing (0325, kept from the runs where it worked).
++          float c130[4];
++          std::memcpy(c130, r + kRegConstantesPs + 130 * 4, sizeof(c130));
++          if (c130[0] != edram_brillo_juego_[0] || c130[1] != edram_brillo_juego_[1]) {
++            edram_brillo_juego_[0] = c130[0];
++            edram_brillo_juego_[1] = c130[1];
++            RecalcularRampa();
++          }
++          break;
++        }
++        break;
++      }
++    }
++    if (ps && edram_pase_post_ && REXCVAR_GET(x360_edram_8bits_a_flotante) && EdramActiva()) {
++      static const uint64_t kPostDibujo[5] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                              UINT64_C(0xCD9469857A0C532A), UINT64_C(0x8D42760B0383C0D8),
++                                              UINT64_C(0x009B4466C815681B)};
++      bool es_post = false;
++      for (uint64_t huella : kPostDibujo) {
++        if (ps->huella_contenedor == huella) es_post = true;
++      }
++      if (es_post) {
++        for (uint32_t i = 0; i < 4; ++i) {
++          ImagenDk* imagen = imagenes_pase_[i];
++          if (!imagen || ((mascaras >> (i * 4)) & 0xF) == 0 || imagen->profundidad || imagen->edram_formato != 0 ||
++              imagen->edram_bpp != 4 || imagen->edram_versiones.empty() || !imagen->edram_filas ||
++              imagen->formato != DkImageFormat_RGBA8_Unorm) {
++            continue;
++          }
++          if (EdramSnapshotPost(*imagen, imagen->edram_filas, "el dibujo")) {
++            edram_pase_post_ = false;  // consumed: one snapshot per post pass, and the close must not snapshot over it
++          }
++          break;  // one 8-bit target per post draw (the tonemap's slot 0)
++        }
++      }
++    }
+   }
+   // Black scene diagnostics: the first draw of each pixel shader into a k_2_10_10_10_FLOAT target (Gears of War 2's
+   // scene), 48 shaders at most: its constants c0-c15 and whether each texture's base and mips hold anything in guest
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index 4342e55..5e5f7e5 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -48,6 +48,38 @@ REXCVAR_DEFINE_BOOL(x360_edram_z_por_pixel, true, "X360",
+ REXCVAR_DEFINE_BOOL(x360_edram_z_por_color, true, "X360",
+                     "Un pase con color de 8 bits y profundidad en la misma base escribe la profundidad como color "
+                     "(GTA IV la restaura asi para las luces): la profundidad recibe la ultima resuelta de esa base");
++REXCVAR_DEFINE_BOOL(x360_edram_8bits_a_flotante, false, "X360",
++                    "Lo que dibujo una vista de color de 8 bits (formato 0) se lleva, al cerrarse su pase, a las vistas "
++                    "7e3 (f3/f12) de la misma base, pitch y MSAA como valores (RGBA8 -> RGBA16F, Copiar3D), no como "
++                    "bits: Max Payne 3 tonemapea en la vista f0 de la base 198 y el cuadro final copia la vista f12 "
++                    "de esas mismas tejas, que sin esto conserva la escena cruda");
++REXCVAR_DEFINE_BOOL(x360_edram_instalar_escena, false, "X360",
++                    "La resolucion de la escena que el tonemap lee (su sampler fmt 26 del ancho de la pantalla, "
++                    "registrada en el dibujo del tonemap) se instala en la vista f3 en la copia frontal: los "
++                    "tonemaps del puerto nunca han escrito f0 y esa resolucion ya vale 0..1, asi que el fotograma "
++                    "presenta la escena sana (sin la curva del tonemap: luces planas, pero real)");
++REXCVAR_DEFINE_BOOL(x360_tonemap_mascara_neutra, false, "X360",
++                    "El fetch de la mascara de efectos de los tonemaps lee un 128x128 cuyo canal G (la "
++                    "antorcha) se invierte de FF a 00 entre el dibujo del cuadro (vertices blancas, VS exacto) y "
++                    "la lectura: se liga una mascara neutra (sin antorcha, sin efecto de exposicion) y el tonemap "
++                    "computa su foto con entradas limpias");
++REXCVAR_DEFINE_BOOL(x360_edram_escena_bajo_interfaz, false, "X360",
++                    "La escena se copia en el objetivo del FXAA justo tras su dibujo, con el motor de copias "
++                    "(sin tocar el pase): el interfaz y la luz dibujan despues SOBRE la escena, dentro de la "
++                    "propia cadena del juego, y la copia frontal queda de respaldo");
++REXCVAR_DEFINE_BOOL(x360_tonemap_profundidad_lejos, false, "X360",
++                    "El fetch de profundidad de los tonemaps lee una resuelta a cero en los fotogramas en que "
++                    "dibujan (las sondas de 0331: todo lo demas sano, la profundidad 00000000): se liga un plano "
++                    "lejano constante (1x1, 1.0) en su lugar - el DoF ve todo enfocado y el tonemap dibuja");
++REXCVAR_DEFINE_BOOL(x360_edram_interfaz, true, "X360",
++                    "Lo que f3 guarda cuando se instala la escena (el FXAA, las luces, el interfaz) se copia "
++                    "primero con el motor de copias y el presentador lo dibuja sobre la escena por su alfa: la "
++                    "imagen de la mejor build con el interfaz encima");
++REXCVAR_DEFINE_BOOL(x360_edram_instalar_en_resolve, false, "X360",
++                    "La escena se instala en el propio resolve del objetivo del tonemap (antes del FXAA, las "
++                    "luces aditivas se saltan) en vez de en la copia frontal: el interfaz y el suavizado del FXAA "
++                    "van encima de la escena. Los tres fallos anteriores de esta rama fueron un solo bug muerto "
++                    "(el salto de luces nunca se armo); apagado, la build se comporta como la mejor");
+ REXCVAR_DEFINE_BOOL(x360_edram_reduccion_directa, true, "X360",
+                     "Un resolve desde una vista 4x cuyas tejas tiene una vista 1x del doble de pitch (GTA IV reduce su "
+                     "escena a 640x360 asi) promedia 2x2 texeles de esa vista, como el resolve de la Xenos promedia las "
+@@ -407,9 +439,166 @@ void RenderDk::EdramCerrarPase() {
+     }
+     if (imagen && imagen->edram_filas) {
+       EdramReclamar(*imagen, imagen->edram_filas);
++      // 0320 v7: NO close-time snapshot. For the tonemap's pass this close comes at the f0 resolve, AFTER the
++      // composite of the SAME pass (identical claves; the probes between them are rejected before the claves check,
++      // so they never close it - dibujos.cpp 1840), so what the pass ends holding is the composite's output: v4's
++      // close snapshot installed exactly that and its gameplay went black at 1.0 install/frame. dibujos snapshots
++      // the first post draw itself; a snapshot here could only install a later writer's output.
+       imagen->edram_filas = 0;
+     }
+   }
++  edram_pase_post_ = false;  // the close consumes the flag, or a stale-true gate would arm the after-draw snapshot
++                             // of an unrelated later pass (v5 dropped this and left the gate leaking)
++}
++
++// 0320 v7: what the 8-bit target a post shader just drew on holds, copied into the side image edram_posteado_ by
++// the COPY ENGINE. dkCmdBufCopyImage binds no render targets, sets no pipeline state and invalidates nothing the
++// running pass depends on: the pass and its recorded state (g_) survive, no re-begin - v6's snapshot went through
++// Copiar3D (a target-rebinding draw) plus a pass re-begin around every post draw, and its console run blackened
++// EVERYTHING, even the cutscenes v4 had colored. Both sides are RGBA8 (formato 0 is RGBA8_Unorm on the host), so
++// the raw copy carries the same values; the install's Copiar3D makes the 8-bit -> float conversion later (v1's
++// proven direction). No source preparation either (v6 ran RestaurarContenido/HacerBorradoPendiente/CompletarBanda
++// here - at this moment the target holds exactly what the draw wrote, and those could clear its rows mid-pass).
++// One snapshot per post pass: dibujos consumes edram_pase_post_ when this succeeds, so the pass's later post draws
++// (the cutscene effect chain) and the shared close cannot overwrite the picture with their own output. The success
++// line (once per 10 s) names the source image (its Vista: base, format, pitch, serie) and probes three texels of
++// the source and of the snapshot; a snapshot that cannot be taken says WHY, once per 10 s - v5's console run died
++// silently (neither its line nor the install counter ever fired).
++bool RenderDk::EdramSnapshotPost(ImagenDk& imagen, uint32_t filas, const char* origen) {
++  const uint32_t filas_post = std::min(filas, imagen.alto);
++  const uint32_t ancho_post = std::min(imagen.ancho, imagen.edram_pitch);
++  const char* fallo = nullptr;
++  if (!filas_post || !ancho_post) {
++    fallo = filas_post ? "ancho 0" : "filas 0";
++  } else if (imagen.formato != DkImageFormat_RGBA8_Unorm) {
++    fallo = "la vista no es RGBA8";  // the copy engine needs both sides in the same format
++  } else {
++    if (!edram_posteado_.viva || edram_posteado_.ancho != imagen.ancho || edram_posteado_.alto != imagen.alto) {
++      DestruirImagen(edram_posteado_);
++      CrearImagen(edram_posteado_, DkImageType_2D, DkImageFormat_RGBA8_Unorm, imagen.ancho, imagen.alto, 1, 1,
++                  DkImageFlags_UsageRender, "post de 8 bits (snapshot 0320)");
++      edram_posteado_valido_ = false;
++    }
++    if (!edram_posteado_.viva) {
++      fallo = "la imagen lateral no se creo";
++    }
++  }
++  if (fallo) {
++    if (deko::AhoraNs() >= edram_posteado_siguiente_) {
++      edram_posteado_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++      REXLOG_INFO("[edram] snapshot post {} ({}x{}): no tomado tras {}, {}", Vista(imagen), ancho_post, filas_post,
++                  origen, fallo);
++    }
++    return false;
++  }
++  // Ordered against the draw that just wrote the source (AntesDeTransferir's barrier makes its writes visible to
++  // the copy engine) and against everything that follows (the barrier back). Between the two the pass is intact.
++  AsegurarTrabajo();
++  MarcarGpu(kGpuCopias);
++  PerfilCopia("post, motor de copias", &imagen, &edram_posteado_, ancho_post, filas_post);
++  AntesDeTransferir();
++  DkImageView vista_fuente{}, vista_post{};
++  dkImageViewDefaults(&vista_fuente, &imagen.imagen);
++  dkImageViewDefaults(&vista_post, &edram_posteado_.imagen);
++  const DkImageRect rect_post = {0, 0, 0, ancho_post, filas_post, 1};
++  dkCmdBufCopyImage(nucleo_.comandos(), &vista_fuente, &rect_post, &vista_post, &rect_post, 0);
++  BarreraTransferencia();
++  transferencia_sin_barrera_ = false;  // the barrier back is emitted above; the next AntesDe3D must not repeat it
++  edram_posteado_valido_ = true;
++  edram_posteado_fotograma_ = fotograma_;
++  ++edram_posteado_versiones_;
++  if (deko::AhoraNs() >= edram_posteado_siguiente_) {
++    // Once per 10 s: what it holds and where it came from.
++    edram_posteado_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++    uint32_t de_la_base = 0;
++    for (const auto& [clave, otra] : destinos_) {
++      if (!otra.profundidad && otra.edram_base == imagen.edram_base) ++de_la_base;
++    }
++    REXLOG_INFO("[edram] snapshot post {} ({}x{} de {}x{}) tras {}, version {}: {} imagenes de color de la base {:03X}",
++                Vista(imagen), ancho_post, filas_post, imagen.ancho, imagen.alto, origen, edram_posteado_versiones_,
++                de_la_base, imagen.edram_base);
++    static constexpr float kPuntos[3][2] = {{0.5f, 0.5f}, {0.25f, 0.75f}, {0.75f, 0.3f}};
++    for (const auto& pt : kPuntos) {
++      const uint32_t x = uint32_t(float(ancho_post) * pt[0]), y = uint32_t(float(filas_post) * pt[1]);
++      SondarTexel(imagen, x, y, fmt::format("post fuente {} ({},{})", Vista(imagen), x, y));
++      SondarTexel(edram_posteado_, x, y, fmt::format("post snapshot ({},{})", x, y));
++    }
++  }
++  return true;
++}
++
++// x360_edram_8bits_a_flotante: the rows an 8-bit color view (format 0) just claimed are carried into the 7e3 views
++// (f3/f12) of the same base, pitch and MSAA as VALUES, a 3D-engine copy that converts RGBA8 -> RGBA16F (Copiar3D),
++// and those views' tiles are marked seen, as a transfer would (the claiming view stays their owner). Why: Max Payne 3
++// tonemaps into base 198's f0 view and the frame's last passes and its final copy read the f12 view of the same tiles;
++// the machinery's own carry points (EdramPreparar at EmpezarPase and Copiar) either never run - the pass in between
++// begins with a whole-target opaque draw, which skips the transfer-in (dibujos.cpp, dibujo_opaco_completo_) and then
++// claims the tiles for the f12 view with its own, stale content - or would reinterpret the 8-bit bits as 7e3
++// (EdramTransferir), not the picture's values. Run 32: "no transfer between the tonemap's resolve and the final one".
++void RenderDk::EdramLlevar8Bits(ImagenDk& vista, uint32_t filas) {
++  if (!REXCVAR_GET(x360_edram_8bits_a_flotante) || !EdramActiva() || vista.profundidad || vista.edram_formato != 0 ||
++      vista.edram_bpp != 4 || vista.edram_versiones.empty()) {
++    return;
++  }
++  filas = std::min(filas, vista.alto);
++  const uint32_t ancho = std::min(vista.ancho, vista.edram_pitch);
++  if (!filas || !ancho) return;
++  ImagenDk* llevadas[4];
++  uint32_t n_llevadas = 0;
++  for (auto& [clave, otra] : destinos_) {
++    // The 7e3 views of these tiles. Format 3 is k_2_10_10_10_FLOAT; a 12 bind (AS_16_16_16_16, what the frame's
++    // final copy reads) never reaches this map as 12: DestinoColor folds it into the f3 image of the same key and
++    // EdramVista's FormatoBase(12) is 3. f3 and f12 are ONE image here (run 65's ten f12 draws land in it), so
++    // matching 3 finds the copy's source; there is no separate f12 destination to also accept.
++    if (otra.serie == vista.serie || otra.profundidad || otra.edram_formato != 3 || otra.edram_bpp != 4 ||
++        otra.edram_base != vista.edram_base || otra.edram_pitch != vista.edram_pitch ||
++        otra.edram_msaa != vista.edram_msaa || otra.edram_versiones.empty()) {
++      continue;
++    }
++    llevadas[n_llevadas++] = &otra;
++    if (n_llevadas == 4) break;  // f3 alone after the fold; a couple more costs nothing
++  }
++  if (!n_llevadas) {
++    EdramLlevar8BitsAviso(vista, "ninguna vista 7e3 (f3/f12) de esa base, pitch y msaa");
++    return;
++  }
++  // As a transfer: the source must be its own content again (a resolve without copy may have given it away), the
++  // destination is written below its pending band. Copiar3D orders itself against the draws and copies before it.
++  RestaurarContenido(vista, true);
++  HacerBorradoPendiente(vista);
++  CompletarBanda(vista, filas, false, 0);
++  for (uint32_t i = 0; i < n_llevadas; ++i) {
++    ImagenDk& otra = *llevadas[i];
++    const uint32_t filas_otra = std::min(filas, otra.alto);
++    const uint32_t n = TejasDeFilas(vista, filas_otra);
++    AntesDeCambiarDestino(&otra);
++    CompletarBanda(otra, filas_otra, false, 0);
++    if (!Copiar3D(vista, 0, 0, ancho, filas_otra, otra, 0, 0)) {
++      otra.edram_generacion = UINT32_MAX;  // nothing carried: the tiles stay to take as a transfer
++      EdramLlevar8BitsAviso(vista, "Copiar3D no pudo llevarlas");
++      continue;
++    }
++    for (uint32_t k = 0; k < n && k < otra.edram_versiones.size(); ++k) {
++      otra.edram_versiones[k] = tejas_color_[(vista.edram_base + k) & (kTejas - 1)].version;
++    }
++    ++edram_llevados_8bits_;
++    edram_pixeles_ += uint64_t(ancho) * filas_otra;
++    if (EdramRegistrando() || deko::AhoraNs() >= edram_llevados_8bits_siguiente_) {
++      // Once per 10 s outside a dump frame: the next run's log names the carry without waiting for one.
++      edram_llevados_8bits_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++      REXLOG_INFO("[edram] c {:03X} f0 {} -> {:03X} f3 {}: filas 0-{}, de 8 bits como valores", vista.edram_base,
++                  vista.edram_pitch, otra.edram_base, otra.edram_pitch, filas_otra);
++    }
++  }
++}
++
++// Why a carry did not happen, at most one line per 10 s: the counter in the 300-frame [edram] report says HOW MANY
++// carries ran; this says why one that should have (an 8-bit view claimed rows, the cvar is on) did not.
++void RenderDk::EdramLlevar8BitsAviso(const ImagenDk& vista, const char* razon) {
++  if (deko::AhoraNs() < edram_llevados_8bits_aviso_siguiente_) return;
++  edram_llevados_8bits_aviso_siguiente_ = deko::AhoraNs() + uint64_t(10) * 1000000000ull;
++  REXLOG_INFO("[edram] c {:03X} f0 {} ({} filas): de 8 bits a flotante no llevado, {}", vista.edram_base,
++              vista.edram_pitch, vista.edram_filas, razon);
+ }
+ 
+ void RenderDk::EdramEstencilPendiente(ImagenDk& destino, bool ejecutar) {
+@@ -874,12 +1063,14 @@ void RenderDk::EdramFotograma() {
+   if (edram_diag_) REXLOG_INFO("[edram-diag] fotograma {} empieza", edram_diag_contador_);
+   if (!EdramActiva() || ++edram_fotogramas_ < 300) return;
+   REXLOG_INFO("[edram] {} fotogramas: {:.1f} transferencias ({:.1f} con stencil) y {:.2f} Mpixeles por fotograma, "
+-              "{:.1f} hechas como borrado, {} sin soporte",
++              "{:.1f} hechas como borrado, {} sin soporte, {:.1f} de 8 bits a flotante",
+               edram_fotogramas_, double(edram_transferencias_) / edram_fotogramas_,
+               double(edram_estencil_pasadas_) / edram_fotogramas_, double(edram_pixeles_) / edram_fotogramas_ / 1e6,
+-              double(edram_borrados_) / edram_fotogramas_, edram_sin_soporte_);
++              double(edram_borrados_) / edram_fotogramas_, edram_sin_soporte_,
++              double(edram_llevados_8bits_) / edram_fotogramas_);
+   edram_fotogramas_ = 0;
+   edram_transferencias_ = edram_pixeles_ = edram_sin_soporte_ = edram_borrados_ = edram_estencil_pasadas_ = 0;
++  edram_llevados_8bits_ = 0;
+ }
+ 
+ }  // namespace rex::x360
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 85b7d1c..531799c 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -139,13 +139,21 @@ DkImageFormat FormatoVistaSigno(DkImageFormat formato, uint32_t signos) {
+       default: return DkImageFormat_None;
+     }
+   }
+-  if ((signos & 0x3F) == 0x3F && ((signos >> 6) == 0 || (signos >> 6) == 3)) {
++  if ((signos & 0x3F) == 0x3F) {
++    // 0314: the alpha's own sign (any of unsigned, signed, biased, gamma) no longer cancels the sRGB view: the view
++    // decodes only RGB, and Max Payne 3's world diffuses carry a signed alpha - cancelled, their gamma bytes were
++    // read as linear and every gameplay texture came out washed white (the cutscenes' materials did not).
+     switch (formato) {
+       case DkImageFormat_RGBA8_Unorm: return DkImageFormat_RGBA8_Unorm_sRGB;
+       case DkImageFormat_RGBA_BC1: return DkImageFormat_RGBA_BC1_sRGB;
+       case DkImageFormat_RGBA_BC2: return DkImageFormat_RGBA_BC2_sRGB;
+       case DkImageFormat_RGBA_BC3: return DkImageFormat_RGBA_BC3_sRGB;
+-      default: return DkImageFormat_None;
++      default: break;
++    }
++    static uint32_t avisados = 0;
++    if (avisados < 8) {
++      ++avisados;
++      REXLOG_WARN("[deko3d] causa gamma: textura con signos gamma sin vista sRGB (formato host {})", uint32_t(formato));
+     }
+   }
+   return DkImageFormat_None;
+@@ -640,6 +648,12 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   if (!cubo && !volumen) {
+     const uint32_t ancho_fetch = (f[2] & 0x1FFF) + 1, alto_fetch = ((f[2] >> 13) & 0x1FFF) + 1;
+     if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, ancho_fetch, alto_fetch)) {
++      // 0333: a resolved texture is relooked at on EVERY draw (the fetch cache in dibujos keys on the fetch words,
++      // which do not change frame to frame, while the texture's baked exp_previo does - whoever fetched it last
++      // baked his scale into the next resolve; a cache hit then skipped this whole exp block and the tonemap read
++      // the raw stored scene 4x hot: the washed frames of mp3_078, the arithmetic of its dumps). The scaled copies
++      // themselves stay cached (ResueltaEscalada), so this only re-runs the exp arithmetic.
++      valido_hasta = fotograma_ ? fotograma_ - 1 : 0;
+       // Read smaller than it is: its corner of the fetch's size (Dead Space 2's 320x180 blur levels live in
+       // 640-wide textures; sampled whole, the final image came out in stretched vertical strips).
+       if (!resuelta->profundidad && ancho_fetch <= resuelta->ancho && alto_fetch <= resuelta->alto &&
+@@ -748,6 +762,48 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     }
+     return VaciaDe(tipo_shader);
+   }
++  // 0315, x360_traza_fetch_escalado: the guest textures too (the resolved branch is traced by 0311). The tonemap
++  // paints black with its resolved inputs verified, so something it samples from guest memory is garbage; this line
++  // names every distinct guest fetch (base, format, signs, size) at most once every 300 frames. One read of the
++  // setting (this sits in every draw's way), a fixed table whose oldest entry leaves (a map that cleared itself all
++  // at once relogged everything, ~600 us a draw), and the size of the fetch's own dimension: a 3D constant read with
++  // the 2D mask is how a 64x64x16 volume printed itself as 6208x7696.
++  static const bool traza_huesped = REXCVAR_GET(x360_traza_fetch_escalado);
++  if (traza_huesped) {
++    struct VistaHuesped {
++      uint64_t clave;
++      uint32_t fotograma;
++    };
++    static VistaHuesped vistas_huesped_[32] = {};
++    // 0316: the trace stops after 512 lines of its own. The game streams textures: every frame brings bases the
++    // 32-key table has not seen, the oldest entry leaves and the new one logs - 11,369 guest lines in one session
++    // (final.log), 2 fps of log I/O for keys whose first line said all they had to say.
++    static uint32_t escritas_huesped_ = 0;
++    if (escritas_huesped_ < 512) {
++    const uint32_t fotograma_h = fotograma_ ? fotograma_ : 1;
++    const uint64_t clave_h = (uint64_t(base & 0x1FFFFFFF) << 21) | (uint64_t(volumen) << 20) |
++                             (uint64_t(formato) << 14) | (uint64_t(signos) << 6) | ((f[2] >> 13) & 0x3F);
++    VistaHuesped* vista_h = nullptr;
++    VistaHuesped* vieja_h = &vistas_huesped_[0];
++    for (VistaHuesped& v : vistas_huesped_) {
++      if (v.clave == clave_h) {
++        vista_h = &v;
++        break;
++      }
++      if (v.fotograma < vieja_h->fotograma) vieja_h = &v;
++    }
++    if (!vista_h) vista_h = vieja_h;  // an unseen key takes the oldest slot; the table is never cleared whole
++    if (vista_h->clave != clave_h || fotograma_h - vista_h->fotograma >= 300) {
++      vista_h->clave = clave_h;
++      vista_h->fotograma = fotograma_h;
++      ++escritas_huesped_;
++      REXLOG_INFO("[traza-fetch] huesped base {:08X} {}x{}{} fmt {} signos {:02X} exp_adjust {}", base,
++                  volumen ? (f[2] & 0x7FF) + 1 : (f[2] & 0x1FFF) + 1,
++                  volumen ? ((f[2] >> 11) & 0x7FF) + 1 : ((f[2] >> 13) & 0x1FFF) + 1,
++                  volumen ? " 3D" : "", formato, signos, int32_t(f[3] << 13) >> 26);
++    }
++    }
++  }
+   const DkImageFormat formato_vista = FormatoVistaSigno(tf.formato, signos);
+   if (signos && formato_vista == DkImageFormat_None) {
+     Avisar(31, "texturas con signo o gamma mezclados o sesgados: se leen sin signo");

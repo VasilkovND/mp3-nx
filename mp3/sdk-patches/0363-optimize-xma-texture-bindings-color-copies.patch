@@ -1,0 +1,707 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 24c816fc..294be6f6 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -26,6 +26,7 @@
+ #include <rex/x360/render_hooks.h>
+ 
+ #include <array>
++#include <bitset>
+ #include <cstdint>
+ #include <deque>
+ #include <memory>
+@@ -361,8 +362,9 @@ class RenderDk final : public DestinosNativos {
+   bool fuerza_barrera_copia_ = false;
+   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0, barreras_z_fusionadas_ = 0;
+   uint64_t copias_directas_ = 0, informe_copias_directas_ = 0;
+-  DkShader fs_copia_directa_[7]{};  // color, 7e3, depth, then 1/4 and 4 for color and 7e3
+-  bool fs_copia_directa_valido_[7]{};
++  uint64_t copias_solo_rojo_ = 0, lecturas_exposicion_directas_ = 0;
++  DkShader fs_copia_directa_[8]{};  // color, 7e3, depth, 1/4 and 4 for color and 7e3, red only
++  bool fs_copia_directa_valido_[8]{};
+   DkShader fs_copia_color_{}, fs_copia_profundidad_{}, fs_copia_signo_{};
+   bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false, fs_copia_signo_valido_ = false;
+   // The copy out of a k_2_10_10_10_FLOAT target (7e3): what that format can hold (Copiar3D's limitar_7e3).
+@@ -791,7 +793,7 @@ class RenderDk final : public DestinosNativos {
+                            uint64_t& valido_hasta);
+   // formato_vista: DkImageFormat_None keeps the image's; a compatible one reinterprets it (signed, sRGB).
+   uint32_t VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host,
+-                   DkImageFormat formato_vista = DkImageFormat_None);
++                   DkImageFormat formato_vista = DkImageFormat_None, bool cuadrado_exposicion = false);
+   uint32_t SamplerDe(const uint32_t* f, bool puntual);
+   uint32_t VaciaDe(uint16_t tipo_shader) const;
+   bool LeerNivel(uint64_t direccion, bool mosaico, uint32_t pitch_bloques, uint64_t fila_bytes, const FormatoDk& tf,
+@@ -846,6 +848,8 @@ class RenderDk final : public DestinosNativos {
+   std::unordered_map<uint64_t, ImagenDk> profundidades_;
+   uint64_t secuencia_resueltas_ = 0;
+   std::unordered_map<uint32_t, Resuelta> resueltas_;
++  // A set bit only requests the normal address/size lookup. Keep it when a view moves or is retired.
++  std::bitset<16384> paginas_resueltas_;
+   // The other sizes resolved to the same address, kept instead of destroyed. Dead Space 2 resolves 1280x360 and
+   // 1280x720 to one address every frame: each resolve destroyed and recreated the other's texture (175 times in
+   // 10 s), and the effects that sample the older one read an empty image (half the screen, in the decompression
+@@ -932,12 +936,15 @@ class RenderDk final : public DestinosNativos {
+   // Per fetch constant, within one frame: the slot, the size and whether it is a point sample.
+   struct CacheFetch {
+     std::array<uint32_t, 6> fetch{};
+-    uint64_t fotograma = UINT64_MAX;
++    uint16_t tipo = UINT16_MAX;
++    bool puntual = false, notificada = false;
+     uint64_t valido_hasta = 0;
+     uint64_t generacion = 0;
+     uint32_t ranura = 0, sampler = 0, ancho = 0, alto = 0;
++    std::array<float, 2> inversos{};
+   };
+   std::array<CacheFetch, 512> cache_fetch_{};
++  std::array<uint16_t, 32> ultimo_fetch_por_registro_{};  // indices into cache_fetch_; PS 0-15, VS 16-31
+   uint64_t generacion_texturas_ = 1;  // goes up when a resolved texture appears or changes size
+ 
+   // Shaders
+@@ -1095,7 +1102,8 @@ class RenderDk final : public DestinosNativos {
+   uint64_t perfil_ns_envio_ = 0;
+   // Subintervals of the existing draw stages. CPU time excludes waits for a work-slot fence.
+   enum DetallePerfil { kGeomPerfil, kPasePerfil, kShaderPerfil, kEstadoFijoPerfil, kInfoPerfil,
+-                       kBuscaPerfil, kCreacionPerfil, kTexturaCpuPerfil, kTexturaSubidaPerfil, kDetallesPerfil };
++                       kBuscaPerfil, kCreacionPerfil, kTexturaCpuPerfil, kTexturaSubidaPerfil,
++                       kTexturasPsReusadasPerfil, kDetallesPerfil };
+   std::array<uint64_t, kDetallesPerfil> perfil_detalle_{};
+   deko::CacheDksh::Lectura perfil_lectura_dksh_{};
+   uint64_t RelojDetallePerfil() const {
+@@ -1106,6 +1114,7 @@ class RenderDk final : public DestinosNativos {
+     uint64_t espera = 0, envio = 0, subidas = 0, bytes = 0, directas = 0, rellenos = 0, dibujos = 0;
+     std::array<uint64_t, kDetallesPerfil> detalle{};
+     deko::CacheDksh::Lectura dksh;
++    uint64_t ticks_hilo = UINT64_MAX;
+   } perfil_base_;
+   struct FotogramaPerfil {
+     uint64_t id = 0, intervalo = 0;
+@@ -1147,20 +1156,21 @@ class RenderDk final : public DestinosNativos {
+   void PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo);
+   void InformeDelPerfil();
+   void InformeCopiasDelPerfil();
+-  // The previous draw's textures (Dibujar reuses them when the pixel shader and its samplers' fetch words match).
++  // The last complete binding for each of 16 shader buckets. A collision replaces that bucket on a miss.
+   struct TexturasPrevias {
+     const EntradaShader* ps = nullptr;
+     const uint32_t* registros = nullptr;
+     uint64_t generacion_fetch = 0;
+     uint64_t trabajo = UINT64_MAX, generacion = 0, valido_hasta = 0;
+-    bool toca_coches = false;
++    uint64_t epoch = 0;
+     uint32_t dir_coches = 0;
+     std::array<uint32_t, 96> fetch{};
+     std::array<DkResHandle, 32> texturas{};
+     uint32_t n_texturas = 0;
+     std::array<uint32_t, 32> inversos{};
+     std::array<uint32_t, 4> tex0{};
+-  } texturas_previas_;
++  };
++  std::array<TexturasPrevias, 16> texturas_previas_{};
+   uint64_t texturas_reusadas_ = 0, informe_texturas_reusadas_ = 0;
+   // Vertex and index ranges kept across frames (nfsmw_dk_geometria.h, nfsmw_dk_geometria_mb).
+   deko::AlmacenGeometria geometria_;
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index a2212105..28751d77 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -34,6 +34,10 @@
+ #include <rex/cvar.h>
+ #include <rex/filesystem.h>
+ 
++#if REX_PLATFORM_SWITCH && REX_ARCH_ARM64
++#include <arm_neon.h>
++#endif
++
+ extern "C" {
+ #if REX_COMPILER_MSVC
+ #pragma warning(push)
+@@ -1105,12 +1109,11 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
+   // channel next to each other. Always saturate because FFmpeg output is
+   // not limited to [-1, 1] (for example 1.095 as seen in 5454082B).
+   constexpr float scale = (1 << 15) - 1;
+-  auto out = reinterpret_cast<int16_t*>(output_buffer);
+-
+   // For testing of vectorized versions, stereo audio is common in 4D5307E6,
+   // since the first menu frame; the intro cutscene also has more than 2
+   // channels.
+ #if REX_ARCH_AMD64
++  auto out = reinterpret_cast<int16_t*>(output_buffer);
+   static_assert(kSamplesPerFrame % 8 == 0);
+   const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
+   const __m128 scale_mm = _mm_set1_ps(scale);
+@@ -1155,7 +1158,38 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
+       _mm_storeu_si128(reinterpret_cast<__m128i*>(&out[i]), out_mm);
+     }
+   }
++#elif REX_PLATFORM_SWITCH && REX_ARCH_ARM64
++  static_assert(kSamplesPerFrame % 8 == 0);
++  const auto convert_four = [scale](const float* input) {
++    // FMIN quiets and propagates any NaN. FMAXNM then selects -1 for it,
++    // matching clamp_float even for signaling NaNs.
++    const auto upper = vminq_f32(vld1q_f32(input), vdupq_n_f32(1.0f));
++    const auto clamped = vmaxnmq_f32(upper, vdupq_n_f32(-1.0f));
++    return vcvtq_s32_f32(vmulq_n_f32(clamped, scale));
++  };
++  const auto convert_eight = [&](const float* input) {
++    return vmovn_high_s32(vmovn_s32(convert_four(input)), convert_four(input + 4));
++  };
++  const auto store_be = [](uint8_t* output, int16x8_t pcm) {
++    vst1q_u8(output, vrev16q_u8(vreinterpretq_u8_s16(pcm)));
++  };
++
++  const auto left = reinterpret_cast<const float*>(samples[0]);
++  if (is_two_channel) {
++    const auto right = reinterpret_cast<const float*>(samples[1]);
++    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
++      const auto l = convert_eight(left + i);
++      const auto r = convert_eight(right + i);
++      store_be(output_buffer + i * 4, vzip1q_s16(l, r));
++      store_be(output_buffer + i * 4 + 16, vzip2q_s16(l, r));
++    }
++  } else {
++    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
++      store_be(output_buffer + i * 2, convert_eight(left + i));
++    }
++  }
+ #else
++  auto out = reinterpret_cast<int16_t*>(output_buffer);
+   uint32_t o = 0;
+   for (uint32_t i = 0; i < kSamplesPerFrame; i++) {
+     for (uint32_t j = 0; j <= uint32_t(is_two_channel); j++) {
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 308b3443..73847d80 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -3,6 +3,13 @@
+ 
+ #include <rex/x360/deko/destinos.h>
+ #include <rex/x360/escrituras.h>
++extern "C" {
++#include <switch/arm/counter.h>
++#include <switch/kernel/svc.h>
++#include <switch/kernel/thread.h>
++#include <switch/result.h>
++#include <switch/runtime/hosversion.h>
++}
+ 
+ #include <map>
+ #include <cstdlib>
+@@ -401,13 +408,17 @@ void main() {
+ // A single sample at the destination pixel. The ordinary and 7e3 variants need no uniform buffer.
+ constexpr const char* kFsCopiaDirecta = R"(
+ layout(binding = 0) uniform sampler2D origen;
+-#ifndef COPIAR_Z
++#if defined(SOLO_ROJO)
++layout(location = 0) out float rojo;
++#elif !defined(COPIAR_Z)
+ layout(location = 0) out vec4 color;
+ #endif
+ void main() {
+   vec4 t = texelFetch(origen, ivec2(gl_FragCoord.xy), 0);
+ #ifdef COPIAR_Z
+   gl_FragDepth = t.r;
++#elif defined(SOLO_ROJO)
++  rojo = t.r;
+ #elif defined(LIMITAR_7E3)
+   color = (vec4(greaterThan(t, vec4(0.0))) * min(t, vec4(31.875, 31.875, 31.875, 1.0))) * FACTOR;
+ #else
+@@ -979,6 +990,8 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   if (escala != 1.0f) {
+     shader_directo = !z && (escala == 0.25f || escala == 4.0f)
+         ? 3 + int(escala == 4.0f) + 2 * int(limitar_7e3) : -1;
++  } else if (!limitar_7e3 && destino.formato == DkImageFormat_R8_Unorm && fs_copia_directa_valido_[7]) {
++    shader_directo = 7;  // the other three components were discarded by this render target
+   }
+   const bool directa = !modos_signo && !solo_finito && !reducir2x2 && shader_directo >= 0 &&
+                        x0 == dx && y0 == dy && fs_copia_directa_valido_[shader_directo] && REXCVAR_GET(x360_copias_directas);
+@@ -1101,6 +1114,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   destino.escrituras_resolve.Anotar(++destino.escritura_color, dy, dy + alto);
+   ++copias_3d_;
+   copias_directas_ += directa;
++  copias_solo_rojo_ += directa && shader_directo == 7;
+   copia3d_pendiente_ = true;
+   AnotarCopia3D(origen.serie, escritura);
+   trabajo_3d_sin_barrera_ = true;  // for a copy engine transfer that comes next
+@@ -1497,6 +1511,7 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+   REXLOG_INFO("[deko3d] textura resuelta en {:08X}, {}x{}, formato {}{}", base, ancho, alto, formato,
+               profundidad ? " (profundidad)" : "");
+   ++generacion_texturas_;  // that address is now sampled from the resolved texture
++  paginas_resueltas_[(base >> 12) % paginas_resueltas_.size()] = true;
+   return &resueltas_.emplace(base, std::move(r)).first->second;
+ }
+ 
+@@ -1513,6 +1528,9 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, ui
+                   direccion);
+     }
+   }
++  // Most ordinary guest textures never had a resolve. Preserve the front-buffer side effects above;
++  // page collisions and differently sized views at the same address still take the full lookup.
++  if (!paginas_resueltas_[(direccion >> 12) % paginas_resueltas_.size()]) return nullptr;
+   const auto it = resueltas_.find(direccion);
+   const bool actual = it != resueltas_.end() && it->second.ultima_escritura;
+   // A fetch of another size than the address's last resolve: the image of its size, if one was kept.
+@@ -3002,12 +3020,13 @@ bool RenderDk::CrearShadersSalida() {
+   }
+   const deko::Compilador::Resultado color = compilador_.Compilar(false, kFsCopiaColor);
+   fs_copia_color_valido_ = color.ok && nucleo_.CargarShader(fs_copia_color_, color.dksh, "copia de color");
+-  for (int modo = 0; modo < 7; ++modo) {
++  for (int modo = 0; modo < int(std::size(fs_copia_directa_)); ++modo) {
+     std::string glsl = "#version 460\n";
+     if (modo == 2) glsl += "#define COPIAR_Z\n";
++    if (modo == 7) glsl += "#define SOLO_ROJO\n";
+     glsl += (modo == 3 || modo == 5) ? "#define FACTOR 0.25\n" :
+             (modo == 4 || modo == 6) ? "#define FACTOR 4.0\n" : "#define FACTOR 1.0\n";
+-    if (modo == 1 || modo >= 5) glsl += "#define LIMITAR_7E3\n";
++    if (modo == 1 || modo == 5 || modo == 6) glsl += "#define LIMITAR_7E3\n";
+     const auto fs = compilador_.Compilar(false, glsl + kFsCopiaDirecta);
+     fs_copia_directa_valido_[modo] = fs.ok && nucleo_.CargarShader(fs_copia_directa_[modo], fs.dksh, "copia directa");
+     if (!fs_copia_directa_valido_[modo]) REXLOG_WARN("[deko3d] copia directa (modo={}): se usa la general: {}", modo, fs.log);
+@@ -3579,6 +3598,8 @@ void RenderDk::InformePeriodico() {
+       dibujos ? double(registros_empujados_ - informe_registros_empujados_) / double(dibujos) : 0.0,
+       dibujos ? double(empujes_ - informe_empujes_) / double(dibujos) : 0.0);
+   X360_INFORME("[deko3d] vistas HDR x4 compactas: {} MiB de escrituras ahorrados en total", bytes_hdr_ahorrados_ >> 20);
++  X360_INFORME("[deko3d] en total: {} lecturas del recorte de exposicion sin copia, {} copias 3D de solo rojo",
++               lecturas_exposicion_directas_, copias_solo_rojo_);
+   X360_INFORME("[deko3d] resolves copiados (total): fuera de ruta {}, sin copia previa {}, origen escrito o cambiado {}, "
+                "destino escrito o cambiado {}, transferencia o trabajo {}, conversion {}",
+                resolve_motivos_[0], resolve_motivos_[1], resolve_motivos_[2], resolve_motivos_[3],
+@@ -3599,7 +3620,7 @@ void RenderDk::InformePeriodico() {
+   X360_INFORME(
+       "[deko3d] comprobacion de texturas: por fotograma {:.2f} MB leidos para sus huellas, {:.2f} MB ahorrados por "
+       "muestreo ({:.1f} recomprobaciones solo con la muestra), {:.1f} aplazadas por el presupuesto; muestreo {} ({} "
+-      "con las dos huellas, {} muestras distintas en total); {:.0f} % de los dibujos reusan las texturas del anterior",
++      "con las dos huellas, {} muestras distintas en total); {:.0f} % de los dibujos reusan los enlaces de texturas de su pixel shader",
+       double(bytes_huella_ - informe_bytes_huella_) / 1048576.0 / fotogramas,
+       double(bytes_ahorrados_muestra_ - informe_bytes_ahorrados_muestra_) / 1048576.0 / fotogramas,
+       double(muestras_aciertos_ - informe_muestras_aciertos_) / fotogramas,
+@@ -3644,8 +3665,12 @@ void RenderDk::InformePeriodico() {
+ 
+ RenderDk::ContadoresPerfil RenderDk::ContadoresDelPerfil() const {
+   const auto io = rex::filesystem::LeerEstadisticasVentana();
++  // One scheduler reading per frame. Per-draw queries would perturb the texture binding path.
++  u64 ticks = 0;
++  const auto tipo = hosversionAtLeast(13, 0, 0) ? InfoType_ThreadTickCount : InfoType_ThreadTickCountDeprecated;
++  const bool con_ticks = R_SUCCEEDED(svcGetInfo(&ticks, tipo, threadGetCurHandle(), UINT64_MAX));
+   return {ns_etapas_, nucleo_.NsEsperandoValla(), perfil_ns_envio_, texturas_subidas_, bytes_subidos_,
+-          io.directas, io.rellenos, dibujados_, perfil_detalle_, perfil_lectura_dksh_};
++          io.directas, io.rellenos, dibujados_, perfil_detalle_, perfil_lectura_dksh_, con_ticks ? ticks : UINT64_MAX};
+ }
+ 
+ void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
+@@ -3679,6 +3704,8 @@ void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
+     f.cpu.dksh.ns -= perfil_base_.dksh.ns;
+     f.cpu.dksh.bytes -= perfil_base_.dksh.bytes;
+     f.cpu.dksh.veces -= perfil_base_.dksh.veces;
++    f.cpu.ticks_hilo = fin.ticks_hilo != UINT64_MAX && fin.ticks_hilo >= perfil_base_.ticks_hilo
++                          ? fin.ticks_hilo - perfil_base_.ticks_hilo : UINT64_MAX;
+     perfil_base_ = fin;
+     if (perfilando_) perfil_medido_ = f;
+   }
+@@ -3728,6 +3755,10 @@ void RenderDk::InformeDelPerfil() {
+                 c.etapas[2] / 1e6, c.etapas[3] / 1e6, c.etapas[4] / 1e6, c.etapas[5] / 1e6,
+                 c.espera / 1e6, c.envio / 1e6, c.subidas, c.bytes, c.directas, c.rellenos);
+     const auto& d = c.detalle;
++    REXLOG_INFO("[deko3d] perfil CPU anillo fotograma {}: CPU del hilo {:.2f} ms (-1 sin medida); "
++                "etapa texturas por dibujo: lote PS reusado {:.2f} ms, otros {:.2f} ms (sumas del fotograma)",
++                f.id, c.ticks_hilo == UINT64_MAX ? -1.0 : armTicksToNs(c.ticks_hilo) / 1e6,
++                d[kTexturasPsReusadasPerfil] / 1e6, (c.etapas[1] - d[kTexturasPsReusadasPerfil]) / 1e6);
+     REXLOG_INFO("[deko3d] perfil CPU detalle fotograma {}: rangos geometria {:.2f} ms; estado: preparar pase {:.2f}, "
+                 "resolver shaders {:.2f}, aplicar y enlazar estado {:.2f} ms; dentro de shaders: metadatos {:.2f}, "
+                 "buscar DKSH {:.2f} (de ello SD {:.2f} ms, {} lecturas, {} B), crear shader {:.2f} ms; "
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 11e1b67c..75b3d715 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -275,6 +275,15 @@ uint32_t EmpujarDiferencias(DkCmdBuf cmd, DkGpuAddr bloque, uint32_t tam_bloque,
+   return empujados;
+ }
+ 
++uint32_t IndiceTonemap(uint64_t huella) {
++  constexpr uint64_t kTonemapas[] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
++                                     UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
++  for (uint32_t t = 0; t < 4; ++t) {
++    if (huella == kTonemapas[t]) return t;
++  }
++  return 4;
++}
++
+ // The per-fetch cache's slot: a multiply-xor mix of the six words of a texture fetch constant (it was an XXH3 call per
+ // sampler per draw; the slot is checked against the whole words anyway).
+ inline uint64_t ClaveFetch(const uint32_t* f) {
+@@ -1361,9 +1370,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   uint64_t marca_etapa = inicio_ns, espera_etapa = espera_inicio_ns;
+   auto cortar_etapa = [&](uint32_t etapa) {
+     const uint64_t ahora = deko::AhoraNs(), espera = nucleo_.NsEsperandoValla();
+-    ns_etapas_[etapa] += (ahora - marca_etapa) - (espera - espera_etapa);
++    const uint64_t ns = (ahora - marca_etapa) - (espera - espera_etapa);
++    ns_etapas_[etapa] += ns;
+     marca_etapa = ahora;
+     espera_etapa = espera;
++    return ns;
+   };
+   // A guest wait for the GPU: the game may rewrite vertex memory it already drew from (DedupeVertices).
+   if (const uint32_t sinc = g_sincronizaciones_anillo.load(std::memory_order_relaxed); sinc != dedupe_sinc_vista_) {
+@@ -1698,14 +1709,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // right bytes at a wrong base = the words point elsewhere; right words and bytes = the binding is clean and the
+   // layout or the upload is left. Settles it in one run.
+   if (REXCVAR_GET(x360_sondar_tonemap) && ps && !entrada->enlaces.empty() && p.vs) {
+-    static const uint64_t kTonemapas[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
+-                                           UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
+-    uint32_t tonemap = 4;
+-    for (uint32_t t = 0; t < 4; ++t) {
+-      if (ps->huella_contenedor == kTonemapas[t]) {
+-        tonemap = t;
+-      }
+-    }
++    const uint32_t tonemap = IndiceTonemap(ps->huella_contenedor);
+     static uint64_t siguiente[4] = {};
+     const uint64_t ahora = deko::AhoraNs();
+     if (tonemap < 4 && ahora >= siguiente[tonemap]) {
+@@ -1774,21 +1778,23 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   const uint32_t dir_coches = ps ? DireccionSombraCoches() : 0;
+   bool sombra_minimo_dibujo = false;
+   uint32_t compartidas[kPalabrasCompartidas] = {};
+-  auto& texturas = texturas_previas_.texturas;
++  static const bool traza_fetch = REXCVAR_GET(x360_traza_fetch_escalado);
++  static uint32_t escritas_dibujo_ = 0;
++  const bool trazar_fetch = traza_fetch && escritas_dibujo_ < 512;
++  auto& previas = texturas_previas_[ps && !trazar_fetch ? ps->numero % texturas_previas_.size() : 0];
++  auto& texturas = previas.texturas;
+   uint32_t n_texturas = 0;
+   uint32_t tex0_ancho = 0, tex0_alto = 0, tex0_formato = 0, tex0_sampler = 0;  // for the GPU profile
+-  // The previous draw's answer, when this one has the same pixel shader and the same fetch words for its samplers
+-  // and nothing about textures changed since (same work, same texture generation, every answer still valid, no
+-  // read of the cars' shadow texture, whose reads feed the shadow minimum's guard).
++  // Check all validity conditions even when a shader returns after intervening draws.
+   bool texturas_reusadas = false;
+-  if (ps && texturas_previas_.ps == ps && texturas_previas_.trabajo == trabajo_ &&
+-      texturas_previas_.generacion == generacion_texturas_ && fotograma_ <= texturas_previas_.valido_hasta &&
+-      !texturas_previas_.toca_coches && texturas_previas_.dir_coches == dir_coches) {
++  if (ps && previas.ps == ps && previas.trabajo == trabajo_ &&
++      previas.generacion == generacion_texturas_ && fotograma_ <= previas.valido_hasta &&
++      previas.epoch == epoch_resolve_ && previas.dir_coches == dir_coches) {
+     bool iguales = true;
+-    if (!p.generacion_fetch || texturas_previas_.registros != r || texturas_previas_.generacion_fetch != p.generacion_fetch) {
++    if (!p.generacion_fetch || previas.registros != r || previas.generacion_fetch != p.generacion_fetch) {
+       for (const SamplerShader& sampler : ps->samplers) {
+         if (sampler.registro < 16 &&
+-            std::memcmp(texturas_previas_.fetch.data() + sampler.registro * 6, r + kRegFetch + uint32_t(sampler.registro) * 6,
++            std::memcmp(previas.fetch.data() + sampler.registro * 6, r + kRegFetch + uint32_t(sampler.registro) * 6,
+                         sizeof(uint32_t) * 6) != 0) {
+           iguales = false;
+           break;
+@@ -1796,39 +1802,84 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+     }
+     if (iguales) {
+-      texturas_previas_.registros = r;
+-      texturas_previas_.generacion_fetch = p.generacion_fetch;
+-      n_texturas = texturas_previas_.n_texturas;
+-      std::memcpy(compartidas + kPalabraInvTamano, texturas_previas_.inversos.data(), sizeof(texturas_previas_.inversos));
+-      tex0_ancho = texturas_previas_.tex0[0];
+-      tex0_alto = texturas_previas_.tex0[1];
+-      tex0_formato = texturas_previas_.tex0[2];
+-      tex0_sampler = texturas_previas_.tex0[3];
++      previas.registros = r;
++      previas.generacion_fetch = p.generacion_fetch;
++      n_texturas = previas.n_texturas;
++      std::memcpy(compartidas + kPalabraInvTamano, previas.inversos.data(), sizeof(previas.inversos));
++      tex0_ancho = previas.tex0[0];
++      tex0_alto = previas.tex0[1];
++      tex0_formato = previas.tex0[2];
++      tex0_sampler = previas.tex0[3];
+       texturas_reusadas = true;
+       ++texturas_reusadas_;
+     }
+   }
++  // A changed material or always-live resolve can invalidate the batch while most individual slots still match.
++  auto resolver_fetch = [&](const SamplerShader& sampler, const uint32_t* fetch, uint32_t registro) -> const CacheFetch& {
++    auto coincide = [&](const CacheFetch& c) {
++      return c.tipo == sampler.tipo && std::memcmp(c.fetch.data(), fetch, sizeof(c.fetch)) == 0;
++    };
++    uint16_t& indice = ultimo_fetch_por_registro_[registro];
++    bool igual = coincide(cache_fetch_[indice]);
++    if (!igual) {
++      indice = (ClaveFetch(fetch) ^ sampler.tipo) & (cache_fetch_.size() - 1);
++      igual = coincide(cache_fetch_[indice]);
++    }
++    CacheFetch& c = cache_fetch_[indice];
++    if (igual && c.generacion == generacion_texturas_ && fotograma_ <= c.valido_hasta) return c;
++
++    uint32_t ancho, alto;
++    bool puntual;
++    c.ranura = PrepararTextura(fetch, sampler.tipo, ancho, alto, puntual, c.valido_hasta);
++    if (!igual) {
++      c.notificada = false;
++      c.tipo = sampler.tipo;
++      std::memcpy(c.fetch.data(), fetch, sizeof(c.fetch));
++    }
++    if (registro < 16 && !c.notificada) {
++      if (novedad_texturas_.insert((uint64_t(fetch[1]) << 32) | fetch[2]).second) {
++        novedad_dibujo_ += fmt::format(" tex{} {:08X} {}x{} fmt {} ({:08X} {:08X} {:08X} {:08X})", registro,
++                                       (fetch[1] >> 12) << 12, ancho, alto, fetch[1] & 0x3F, fetch[2], fetch[3],
++                                       fetch[4], fetch[5]);
++      }
++      c.notificada = true;
++    }
++    // A live resolve still runs PrepararTextura on every read. Only its independent sampler and dimensions persist.
++    if (!igual || puntual != c.puntual || !c.sampler) {
++      c.sampler = SamplerDe(fetch, puntual);
++      c.puntual = puntual;
++    }
++    if (ancho != c.ancho || alto != c.alto) {
++      c.ancho = ancho;
++      c.alto = alto;
++      c.inversos = {ancho ? 1.0f / float(ancho) : 0.0f, alto ? 1.0f / float(alto) : 0.0f};
++    }
++    c.generacion = generacion_texturas_;
++    return c;
++  };
+   uint64_t valido_minimo = UINT64_MAX;
+   bool toca_coches = false;
+   if (ps && !texturas_reusadas) {
++    const uint64_t trabajo_inicial = trabajo_, generacion_inicial = generacion_texturas_, epoch_inicial = epoch_resolve_;
++    const bool tonemap = IndiceTonemap(ps->huella_contenedor) < 4;
++    const bool sustituir_mascara = tonemap && REXCVAR_GET(x360_tonemap_mascara_neutra);
+     texturas.fill(0);  // preserve the empty handles in gaps in a new binding
+     for (const SamplerShader& sampler : ps->samplers) {
+       if (sampler.registro >= 16) {
+         continue;
+       }
+       const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
+-      std::memcpy(texturas_previas_.fetch.data() + sampler.registro * 6, fetch, 6 * sizeof(uint32_t));
++      std::memcpy(previas.fetch.data() + sampler.registro * 6, fetch, 6 * sizeof(uint32_t));
+       // 0312, x360_traza_fetch_escalado: which pixel shader and slot reads which texture with which scale, before the
+       // fetch cache hides it. The scene and the bloom chain mix exp_adjust -11 and -13 reads of one resolved address;
+       // the draw that reads it four times brighter than the game meant is what whitens lit textures, and only the
+       // shader's number tells the two apart.
+-      if ([] { static const bool traza_ = REXCVAR_GET(x360_traza_fetch_escalado); return traza_; }()) {
++      if (trazar_fetch) {
+         // 0316: every distinct (PS, slot, base, fmt, signos) - the tonemap's guest sampler (its HHSampler, slot 13,
+         // has exp_adjust 0 and no signs, so no filter may hide it). The map grows with the real texture set only.
+         static std::unordered_map<uint64_t, uint32_t> vistas_dibujo_;
+         // 0316: this trace stops after 512 lines too (the map with it: streaming textures brought a new key per
+         // frame, and every key relogged every 300 frames).
+-        static uint32_t escritas_dibujo_ = 0;
+         if (escritas_dibujo_ < 512) {
+         const int32_t fexp = int32_t(fetch[3] << 13) >> 26;
+         const uint32_t fsignos = (fetch[0] >> 2) & 0xFF;
+@@ -1846,43 +1897,15 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         }
+         }
+       }
+-      CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
+-      if (!(fotograma_ <= cache.valido_hasta && cache.generacion == generacion_texturas_ &&
+-            std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0)) {
+-        bool puntual = false;
+-        uint32_t ancho = 0, alto = 0;
+-        uint64_t valido_hasta = fotograma_;
+-        const uint32_t ranura = PrepararTextura(fetch, sampler.tipo, ancho, alto, puntual, valido_hasta);
+-        if (novedad_texturas_.insert((uint64_t(fetch[1]) << 32) | fetch[2]).second) {
+-          novedad_dibujo_ += fmt::format(" tex{} {:08X} {}x{} fmt {} ({:08X} {:08X} {:08X} {:08X})", sampler.registro,
+-                                         (fetch[1] >> 12) << 12, ancho, alto, fetch[1] & 0x3F, fetch[2], fetch[3],
+-                                         fetch[4], fetch[5]);
+-        }
+-        cache.valido_hasta = valido_hasta;
+-        cache.sampler = SamplerDe(fetch, puntual);
+-        cache.ranura = ranura;
+-        cache.ancho = ancho;
+-        cache.alto = alto;
+-        cache.fotograma = fotograma_;
+-        cache.generacion = generacion_texturas_;
+-        std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
+-      }
++      const CacheFetch& cache = resolver_fetch(sampler, fetch, sampler.registro);
+       valido_minimo = std::min(valido_minimo, cache.valido_hasta);
+       // 0332, x360_tonemap_profundidad_lejos: the tonemaps' depth fetch reads an all-zero resolve in the frames
+       // they draw (0331's probes: every other input sane, the depth 00000000 - the DoF math on it is the one
+       // live suspect for the output's zero). A constant far plane (1x1, 1.0) is bound in its place: the DoF sees
+       // everything in focus and the tonemap draws. The tonemaps only - the composite's own depth read is not
+       // touched.
+-      bool lejos = false;
+-      bool mascara_neutra = false;
+-      if (REXCVAR_GET(x360_tonemap_mascara_neutra) && sampler.registro < 16 &&
+-          (fetch[1] & 0x3F) == 6 && ((fetch[2] & 0x1FFF) + 1) == 128 && (((fetch[2] >> 13) & 0x1FFF) + 1) == 128) {
+-        static const uint64_t kTonemapasMascara[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
+-                                                      UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
+-        for (uint64_t huella_m : kTonemapasMascara) {
+-          if (ps && ps->huella_contenedor == huella_m) mascara_neutra = true;
+-        }
+-      }
++      const bool mascara_neutra = sustituir_mascara && (fetch[1] & 0x3F) == 6 &&
++                                 (fetch[2] & 0x1FFF) == 127 && ((fetch[2] >> 13) & 0x1FFF) == 127;
+       if (mascara_neutra && !edram_tonema_mascara_.viva) {
+         if (CrearImagen(edram_tonema_mascara_, DkImageType_2D, DkImageFormat_RGBA8_Unorm, 1, 1, 1, 1, 0,
+                         "mascara neutra (0343)")) {
+@@ -1898,17 +1921,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+           }
+         }
+       }
+-      if (REXCVAR_GET(x360_tonemap_profundidad_lejos) && sampler.registro < 16 && imagenes_pase_[0] &&
+-          imagenes_pase_[0]->edram_base != 0) {  // 0336: base 000 is the menu/cutscene home - their chain untouched
+-        static const uint64_t kTonemapasLejos[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
+-                                                    UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
+-        const uint32_t fmt_f = fetch[1] & 0x3F;
+-        if ((fmt_f == 22 || fmt_f == 23) &&
+-            (ps->huella_contenedor == kTonemapasLejos[0] || ps->huella_contenedor == kTonemapasLejos[1] ||
+-             ps->huella_contenedor == kTonemapasLejos[2] || ps->huella_contenedor == kTonemapasLejos[3])) {
+-          lejos = true;
+-        }
+-      }
++      const uint32_t formato = fetch[1] & 0x3F;
++      const bool lejos = tonemap && (formato == 22 || formato == 23) && REXCVAR_GET(x360_tonemap_profundidad_lejos) &&
++                         imagenes_pase_[0] && imagenes_pase_[0]->edram_base != 0;
+       if (lejos && !edram_tonema_lejos_.viva) {
+         if (CrearImagen(edram_tonema_lejos_, DkImageType_2D, DkImageFormat_RGBA16_Float, 1, 1, 1, 1, 0,
+                         "tonemap lejos (0332)")) {
+@@ -1930,8 +1945,6 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+                                     : lejos && edram_tonema_lejos_.viva
+                                         ? VistaDe(edram_tonema_lejos_, 0x688 /* RGBA */, 0x688)
+                                         : cache.ranura;
+-      const uint32_t ancho_final = (sustituida_m || lejos) ? 1u : cache.ancho;
+-      const uint32_t alto_final = (sustituida_m || lejos) ? 1u : cache.alto;
+       const DkResHandle h = dkMakeTextureHandle(ranura_final, cache.sampler);
+       if (!tex0_ancho) {
+         tex0_ancho = cache.ancho;
+@@ -1959,21 +1972,20 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         texturas[16 + sampler.registro] = pareja_h;
+         n_texturas = std::max<uint32_t>(n_texturas, 16u + sampler.registro + 1u);
+       }
+-      const float inv[2] = {cache.ancho ? 1.0f / float(cache.ancho) : 0.0f,
+-                            cache.alto ? 1.0f / float(cache.alto) : 0.0f};
+-      std::memcpy(compartidas + kPalabraInvTamano + sampler.registro * 2, inv, sizeof(inv));
+-    }
+-    texturas_previas_.ps = ps;
+-    texturas_previas_.trabajo = trabajo_;
+-    texturas_previas_.generacion = generacion_texturas_;
+-    texturas_previas_.valido_hasta = valido_minimo;
+-    texturas_previas_.toca_coches = toca_coches || sombra_minimo_dibujo;
+-    texturas_previas_.dir_coches = dir_coches;
+-    texturas_previas_.registros = r;
+-    texturas_previas_.generacion_fetch = p.generacion_fetch;
+-    texturas_previas_.n_texturas = n_texturas;
+-    std::memcpy(texturas_previas_.inversos.data(), compartidas + kPalabraInvTamano, sizeof(texturas_previas_.inversos));
+-    texturas_previas_.tex0 = {tex0_ancho, tex0_alto, tex0_formato, tex0_sampler};
++      std::memcpy(compartidas + kPalabraInvTamano + sampler.registro * 2, cache.inversos.data(), sizeof(cache.inversos));
++    }
++    // Tonemap substitutions depend on the current render target. Car-shadow reads update a guard on every draw.
++    previas.ps = (tonemap || toca_coches) ? nullptr : ps;
++    previas.trabajo = trabajo_inicial;
++    previas.generacion = generacion_inicial;
++    previas.epoch = epoch_inicial;
++    previas.valido_hasta = valido_minimo;
++    previas.dir_coches = dir_coches;
++    previas.registros = r;
++    previas.generacion_fetch = p.generacion_fetch;
++    previas.n_texturas = n_texturas;
++    std::memcpy(previas.inversos.data(), compartidas + kPalabraInvTamano, sizeof(previas.inversos));
++    previas.tex0 = {tex0_ancho, tex0_alto, tex0_formato, tex0_sampler};
+   }
+   // The vertex shader's textures: GTA IV's cars read their deformation (DamageSampler, 110 vertex shaders), its light
+   // volumes shadow and light maps. They were never bound: those shaders read an empty slot, the cars lost their doors
+@@ -1989,26 +2001,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     if ((fetch[0] & 0x3) != uint32_t(xenos::FetchConstantType::kTexture)) {
+       continue;
+     }
+-    CacheFetch& cache = cache_fetch_[ClaveFetch(fetch) & (cache_fetch_.size() - 1)];
+-    if (!(fotograma_ <= cache.valido_hasta && cache.generacion == generacion_texturas_ &&
+-          std::memcmp(cache.fetch.data(), fetch, sizeof(cache.fetch)) == 0)) {
+-      bool puntual = false;
+-      uint32_t ancho = 0, alto = 0;
+-      uint64_t valido_hasta = fotograma_;
+-      cache.ranura = PrepararTextura(fetch, sampler.tipo, ancho, alto, puntual, valido_hasta);
+-      cache.valido_hasta = valido_hasta;
+-      cache.sampler = SamplerDe(fetch, puntual);
+-      cache.ancho = ancho;
+-      cache.alto = alto;
+-      cache.fotograma = fotograma_;
+-      cache.generacion = generacion_texturas_;
+-      std::memcpy(cache.fetch.data(), fetch, sizeof(cache.fetch));
+-    }
++    const CacheFetch& cache = resolver_fetch(sampler, fetch, 16u + sampler.registro);
+     texturas_vs[sampler.registro] = dkMakeTextureHandle(cache.ranura, cache.sampler);
+     n_texturas_vs = std::max<uint32_t>(n_texturas_vs, sampler.registro + 1u);
+   }
+ 
+-  cortar_etapa(1);
++  const uint64_t ns_texturas = cortar_etapa(1);
++  if (texturas_reusadas) perfil_detalle_[kTexturasPsReusadasPerfil] += ns_texturas;
+   // --- Upload space for everything this draw needs from here on, all in one slot
+   const uint32_t bytes_indices =
+       con_indices && !indices_almacen.gpu ? (indices_de_16 ? n_indices * 2 : n_indices * 4) : 0;
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 64770fdd..4d8dd8b2 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -73,10 +73,13 @@ REXCVAR_DEFINE_BOOL(x360_traza_fetch_escalado, false, "X360",
+                     "vistas de formato con biases de copia distintos; un error de potencia de dos en el neto es lo "
+                     "que blanquea la entrada del tonemap)");
+ REXCVAR_DECLARE(bool, nfsmw_dk_compresion_color);
++REXCVAR_DECLARE(bool, x360_copias_directas);
+ REXCVAR_DEFINE_BOOL(x360_comprimir_vistas_hdr, true, "X360",
+                     "Compresion de color sin perdida en las vistas HDR grandes escritas y leidas por el motor 3D");
+ REXCVAR_DEFINE_BOOL(x360_fundir_recorte_hdr, true, "X360",
+                     "Recorta y escala las resueltas de color flotante en un solo dibujo");
++REXCVAR_DEFINE_BOOL(x360_exposicion_sin_copia, true, "X360",
++                    "Muestrea el cuadrado de exposicion R32 dentro de su tesela original sin copiar los texels");
+ REXCVAR_DECLARE(bool, x360_resolve_exp_previsto);  // destinos.cpp
+ REXCVAR_DECLARE(bool, x360_resolve_16_fijo);  // destinos.cpp
+ 
+@@ -285,19 +288,26 @@ void RenderDk::EscribirDescriptorImagen(uint32_t ranura, const DkImageView& vist
+ }
+ 
+ uint32_t RenderDk::VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host,
+-                           DkImageFormat formato_vista) {
++                           DkImageFormat formato_vista, bool cuadrado_exposicion) {
++  // The R32 square crop has a single possible size per image (its height). Its
++  // descriptor is retired on the parent image's fence together with the full view.
++  static_assert(DkImageFormat_Count < 0xFF);
+   const uint64_t clave = (imagen.serie << 24) ^ (uint64_t(swizzle_guest & 0xFFF) << 12) ^ swizzle_host ^
+-                         (uint64_t(formato_vista) << 56);
++                         ((cuadrado_exposicion ? UINT64_C(0xFF) : uint64_t(formato_vista)) << 56);
+   if (const auto it = vistas_.find(clave); it != vistas_.end()) {
+     return it->second;
+   }
++  DkImage cuadrado;
++  if (cuadrado_exposicion &&
++      !InicializarSobre(cuadrado, imagen.memoria, imagen.formato, imagen.flags, imagen.alto, imagen.alto,
++                        imagen.memoria_alto)) return 0;
+   const uint32_t ranura = ReservarDescriptorImagen();
+   if (!ranura) {
+     Avisar(35, "tabla de descriptores de imagenes llena");
+     return 0;
+   }
+   DkImageView v;
+-  dkImageViewDefaults(&v, &imagen.imagen);
++  dkImageViewDefaults(&v, cuadrado_exposicion ? &cuadrado : &imagen.imagen);
+   Swizzle(swizzle_guest, swizzle_host, v.swizzle);
+   if (formato_vista != DkImageFormat_None) {
+     v.format = formato_vista;
+@@ -679,6 +689,27 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       const int8_t exp_previa = resuelta->exp_previo;
+       const int32_t exp_resto = exp_adjust - exp_previa;
+       const ImagenDk* escalada = nullptr;
++      // MP3 resolves its exposure to 8x1 and 8x4 and reads a square at the
++      // origin. Both R32 images occupy one 64-byte x 8-row GOB. Their texel
++      // addresses are identical, including the stride, and the square's own
++      // texture descriptor provides the original crop's filtering and edges.
++      // The physical source is only sampled by the normal draw (AntesDe3D).
++      if (resuelta->formato == DkImageFormat_R32_Float && resuelta->tipo == DkImageType_2D &&
++          resuelta->capas == 1 && resuelta->niveles == 1 && resuelta->memoria_alto == resuelta->alto &&
++          resuelta->flags == (DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine) &&
++          resuelta->ancho <= 16 && resuelta->alto <= 8 && ancho_fetch < resuelta->ancho &&
++          ancho_fetch == alto_fetch && alto_fetch == resuelta->alto && (f[1] & 0x3F) == 36 &&
++          !exp_adjust && !exp_previa && (signos == 0 || signos == 0x55) &&
++          fs_copia_directa_valido_[0] && REXCVAR_GET(x360_copias_directas) &&
++          REXCVAR_GET(x360_exposicion_sin_copia)) {
++        const uint16_t host = resuelta->intercambio_rb ? kSwizzleBGRA : kSwizzleRGBA;
++        if (const uint32_t descriptor = VistaDe(*resuelta, swizzle, host, DkImageFormat_None, true)) {
++          ++lecturas_exposicion_directas_;
++          ancho_out = ancho_fetch;
++          alto_out = alto_fetch;
++          return descriptor;
++        }
++      }
+       // The old two-pass crop stores these floating-point texels back in their original format.
+       // Reading the same corner directly also keeps the crop's own (independent) exposure prediction.
+       if (!resuelta->profundidad && ancho_fetch <= resuelta->ancho && alto_fetch <= resuelta->alto &&

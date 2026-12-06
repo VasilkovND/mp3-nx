@@ -1,0 +1,843 @@
+diff --git a/include/rex/x360/deko/geometria.h b/include/rex/x360/deko/geometria.h
+index 8307ef32..de7d4bca 100644
+--- a/include/rex/x360/deko/geometria.h
++++ b/include/rex/x360/deko/geometria.h
+@@ -41,6 +41,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <deque>
++#include <memory>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -116,6 +117,20 @@ class AlmacenGeometria {
+   void Usar(Entrada* e, uint64_t trabajo);
+   const x360::LimitesSombra* LimitesPosicion(Entrada& e, uint32_t stride, uint32_t offset, bool media);
+ 
++  // Raw guest shadow for a manual SSBO. A hit is byte-exact after every frame, work change and guest wait.
++  // On admission the caller converts the returned immutable snapshot to the supplied GPU block.
++  struct ResultadoManual {
++    DkGpuAddr gpu = 0;
++    const uint8_t* origen = nullptr;
++    uint8_t* destino = nullptr;
++  };
++  ResultadoManual BuscarManual(const uint8_t* datos, uint32_t bytes, uint32_t orden);
++  struct EstadisticasManuales {
++    uint64_t aciertos = 0, bytes_aciertos = 0;  // exact matches across different frames only
++    uint64_t cambios = 0, admitidos = 0;
++  };
++  const EstadisticasManuales& manuales() const { return estadisticas_manuales_; }
++
+   const Estadisticas& estadisticas() const { return estadisticas_; }
+   uint64_t bytes_usados() const { return bytes_usados_; }
+   uint64_t bytes_total() const { return bytes_total_; }
+@@ -154,6 +169,17 @@ class AlmacenGeometria {
+ 
+   Resultado Consultar(const uint8_t* datos, uint32_t bytes, uint64_t modo, uint32_t bytes_host, uint8_t*& destino);
+   void Admitida(const Resultado& r);
++  struct Manual {
++    Entrada bloque;
++    std::unique_ptr<uint8_t[]> sombra;
++  };
++  static constexpr uint32_t kTopeManual = 8u << 20;
++  std::array<Manual, 256> manuales_{};
++  uint32_t bytes_manuales_ = 0;
++  EstadisticasManuales estadisticas_manuales_{};
++  void SoltarManual(Manual& m);
++  void SoltarManualesAntiguos();
++  bool ReservarLibre(uint32_t tam, Entrada& e);
+   bool Reservar(uint32_t bytes, Entrada& e);
+   // Gives its block back: at once if no work that bound it can be running, later otherwise.
+   void SoltarBloque(Entrada& e);
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 294be6f6..c965dd53 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -25,6 +25,7 @@
+ #include <rex/x360/shader_entry.h>
+ #include <rex/x360/render_hooks.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <bitset>
+ #include <cstdint>
+@@ -204,12 +205,12 @@ struct EntradaVerticesDk {
+   // The fetches the shader does itself (ElementoVertice::manual): each one's descriptor for dsVfetch (shader_common.h
+   // of the deko3d library: uint4 {storage buffer | format << 8 | signed << 16 | integer << 17, offset, stride,
+   // g_InputRemap code}) at its element's position, and the fetch constants of the storage buffers (0-3).
+-  struct Manual {
+-    uint32_t k = 0;  // the element's position: the descriptor's index
+-    uint32_t ranura = 0, formato = 0, offset = 0, zancada = 0, remapeo = 0;
+-    bool con_signo = false, entero = false;
++  struct DescriptoresManuales {
++    std::array<uint32_t, 64> palabras{};
++    DkGpuAddr gpu = 0;
++    uint64_t trabajo = UINT64_MAX;
+   };
+-  std::vector<Manual> manuales;
++  std::unique_ptr<DescriptoresManuales> manuales;
+   std::vector<uint32_t> ranuras_manuales;  // storage buffer b reads vertex fetch constant ranuras_manuales[b]
+   // Integer inputs (BLENDINDICES, uint4 in the shaders) fetched from a 32-bit float format: Xenos fetches give floats,
+   // the host attribute cannot convert one into an integer, so the copy of that stream gets those words as integers
+@@ -481,7 +482,14 @@ class RenderDk final : public DestinosNativos {
+   void BorrarFilas(ImagenDk& destino, uint32_t i, uint32_t desde, uint32_t hasta);
+   // Something is about to reach row `hasta` of a target: its useful area grows, and the rows its last clear left are
+   // cleared first. `ligado`: bound in the current pass at index `i` (color) or as depth.
+-  void CompletarBanda(ImagenDk& destino, uint32_t hasta, bool ligado, uint32_t i);
++  void CompletarBanda(ImagenDk& destino, uint32_t hasta, bool ligado, uint32_t i) {
++    hasta = std::min(hasta, destino.alto);
++    if (hasta > destino.alto_usado) destino.alto_usado = hasta;
++    if (destino.banda_sucia && hasta > destino.alto_borrado && !destino.borrado_pendiente) {
++      CompletarBandaPendiente(destino, hasta, ligado, i);
++    }
++  }
++  void CompletarBandaPendiente(ImagenDk& destino, uint32_t hasta, bool ligado, uint32_t i);
+   // The bound pass's targets (EmpezarPase), for CompletarBanda in each draw.
+   std::array<ImagenDk*, 5> imagenes_pase_{};
+   // nfsmw_nativo_frontal_perezoso: the resolve of the scene to the front buffer is not copied. The Swap paints from the
+@@ -530,7 +538,20 @@ class RenderDk final : public DestinosNativos {
+     bool borrada = false;
+     float valor[4] = {};
+   };
+-  std::array<TejaEdram, kTejasEdram> tejas_color_{}, tejas_z_{};
++  // Passes generally claim hundreds of consecutive tiles with the same owner, version and clear.
++  struct MapaTejas {
++    static constexpr uint32_t kGrupo = 32;
++    std::array<TejaEdram, kTejasEdram> sueltas{};
++    std::array<TejaEdram, kTejasEdram / kGrupo> grupos{};  // null owner means use the individual tiles
++    const TejaEdram& operator[](uint32_t i) const {
++      const auto& g = grupos[i / kGrupo];
++      return g.dueno ? g : sueltas[i];
++    }
++    uint32_t Tramo(uint32_t i) const {
++      return grupos[i / kGrupo].dueno ? kGrupo - i % kGrupo : 1;
++    }
++    void Asignar(uint32_t base, uint32_t cantidad, const TejaEdram& t);
++  } tejas_color_, tejas_z_;
+   uint32_t version_edram_ = 0;
+   uint32_t generacion_color_ = 0, generacion_z_ = 0;  // claims so far, per map
+   bool EdramActiva() const;
+@@ -572,10 +593,10 @@ class RenderDk final : public DestinosNativos {
+   bool edram_z_filas_valido_ = false;
+   DkShader fs_edram_estencil_{};
+   bool edram_fs_estencil_valido_ = false;
+-  std::array<DkShader, 3> edram_color_simple_{};
++  std::array<DkShader, 4> edram_color_simple_{};
+   DkShader fs_edram_rgba8_a_rg16_1x_{};
+   bool edram_rgba8_a_rg16_1x_valido_ = false;
+-  std::array<bool, 3> edram_simple_valido_{};
++  std::array<bool, 4> edram_simple_valido_{};
+   int32_t edram_shaders_ = 0;  // 0 not tried, 1 ready, -1 failed
+   uint64_t edram_transferencias_ = 0, edram_pixeles_ = 0, edram_sin_soporte_ = 0, edram_fotogramas_ = 0;
+   uint64_t edram_borrados_ = 0, edram_estencil_pasadas_ = 0;
+@@ -1194,8 +1215,8 @@ class RenderDk final : public DestinosNativos {
+   DkGpuAddr constantes_vs_gpu_ = 0, constantes_ps_gpu_ = 0;
+   uint64_t constantes_trabajo_ = UINT64_MAX;
+   // Constants by differences (nfsmw_dk_constantes_por_diferencias): one block per stage and work slot, written whole
+-  // once when the work starts and then kept in step with the game's registers by pushing only the 16-byte registers
+-  // that changed (dkCmdBufPushConstants: inline in the command list, in order with the draws). The game changes a
++  // once when the work starts and then kept in step by pushing runs of changed 16-byte registers, merging runs
++  // separated by a single register (dkCmdBufPushConstants: inline in draw order). The game changes a
+   // few registers per draw (a world matrix) and the copy of whole blocks into uncached memory was most of the ring
+   // thread's "uploads" stage. The comparison is exact (against what was pushed); the generations only decide
+   // whether to compare. The deferred sky keeps whole copies: later pushes would change what it reads.
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 73847d80..6b027ae2 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -2264,15 +2264,7 @@ void RenderDk::BorrarFilas(ImagenDk& destino, uint32_t i, uint32_t desde, uint32
+   destino.banda_sucia = destino.alto_borrado < destino.alto;
+ }
+ 
+-void RenderDk::CompletarBanda(ImagenDk& destino, uint32_t hasta, bool ligado, uint32_t i) {
+-  hasta = std::min(hasta, destino.alto);
+-  if (hasta > destino.alto_usado) {
+-    destino.alto_usado = hasta;
+-  }
+-  // A pending clear will cover the useful area as it is when it is done.
+-  if (!destino.banda_sucia || hasta <= destino.alto_borrado || destino.borrado_pendiente) {
+-    return;
+-  }
++void RenderDk::CompletarBandaPendiente(ImagenDk& destino, uint32_t hasta, bool ligado, uint32_t i) {
+   const uint32_t desde = destino.alto_borrado;
+   const uint32_t hasta_banda = std::max(AltoDeBorrado(destino), std::min(destino.alto, (hasta + 7) & ~7u));
+   ++bandas_completadas_;
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 75b3d715..5090cd87 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -62,9 +62,8 @@ REXCVAR_DEFINE_BOOL(x360_edram_saltar_muertas, true, "X360",
+                     "pantalla completa sin mezcla, prueba ni descarte) no recibe lo que otras vistas tienen en esas "
+                     "tejas: GTA IV convierte su mapa de sombras a R32F sobre tejas de la escena (3 ms de transferencias)");
+ REXCVAR_DEFINE_BOOL(x360_vertices_manuales_reusados, true, "X360",
+-                    "Los bufers de vertices que lee el propio shader (dsVfetch): dentro de un trabajo, el mismo bufer "
+-                    "se vuelve a enlazar sin copiarlo (no entre fotogramas: la tela de la chaqueta de Max cambia cada "
+-                    "fotograma). false = copiados enteros en cada dibujo, como antes");
++                    "Reutiliza los bufers de dsVfetch dentro de un trabajo. Entre fotogramas solo reutiliza un bufer "
++                    "guardado si todos sus bytes siguen iguales. false = copiar en cada dibujo");
+ REXCVAR_DEFINE_BOOL(x360_alfa_a_cobertura, true, "X360",
+                     "Alpha to coverage (RB_COLORCONTROL bit 4) como prueba de alfa >= 0.5, como Xenia con una muestra: "
+                     "las hojas de los arboles y los cables de los puentes de GTA IV salian como tarjetas enteras");
+@@ -132,8 +131,8 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_cielo_aplazado, true, "NFSMW",
+                     "del mismo pase, en vez de dibujarlo el primero sobre un Z-buffer vacio. Es un solo "
+                     "dibujo opaco que prueba la profundidad y no la escribe, asi que la imagen es identica");
+ REXCVAR_DEFINE_BOOL(nfsmw_dk_constantes_por_diferencias, true, "NFSMW",
+-                    "deko3d: las constantes de los shaders se mandan por diferencias (solo los registros que cambiaron, "
+-                    "dentro de la lista de comandos) en vez de copiar el bloque entero en cada dibujo. false = copiar")
++                    "deko3d: manda los grupos de registros que cambiaron dentro de la lista de comandos "
++                    "en vez de copiar el bloque entero en cada dibujo. false = copiar")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_BOOL(nfsmw_nativo_sin_ps_sin_color, true, "NFSMW",
+                     "Renderizador nativo (17/09, build 157): en los dibujos que no escriben ningun color, sin etapa de "
+@@ -228,8 +227,8 @@ constexpr uint32_t kUboBytesPs = 256 * 16;
+ constexpr uint32_t kUboBytesCompartidas = 31 * 16;
+ constexpr uint32_t kTodasLasSalidas = ~0u;
+ 
+-// The 16-byte registers of [desde, hasta) (bytes) that differ from `sombra` are pushed into the block at `bloque` and
+-// copied to `sombra`; runs of changed registers go in one push. Returns the registers pushed.
++// Push changed 16-byte registers in [desde, hasta) (bytes). A deko3d push has a seven-word header, so including
++// one unchanged register between runs saves a command and three words. Returns the number of registers sent.
+ uint32_t EmpujarDiferencias(DkCmdBuf cmd, DkGpuAddr bloque, uint32_t tam_bloque, const uint32_t* actual,
+                             uint32_t* sombra, uint32_t desde, uint32_t hasta, uint64_t& empujes) {
+   auto iguales = [&](uint32_t r) {
+@@ -262,15 +261,22 @@ uint32_t EmpujarDiferencias(DkCmdBuf cmd, DkGpuAddr bloque, uint32_t tam_bloque,
+       continue;
+     }
+     uint32_t f = r + 1;
+-    while (f < fin && !iguales(f)) {
+-      ++f;
++    for (;;) {
++      while (f < fin && !iguales(f)) {
++        ++f;
++      }
++      if (f + 1 >= fin || iguales(f + 1)) {
++        break;
++      }
++      f += 2;
+     }
+     const uint32_t bytes = (f - r) * 16;
+     dkCmdBufPushConstants(cmd, bloque, tam_bloque, r * 16, bytes, actual + r * 4);
+     std::memcpy(sombra + r * 4, actual + r * 4, bytes);
+     empujados += f - r;
+     ++empujes;
+-    r = f;
++    // At the end of the run the next two registers (when present) were both checked and equal.
++    r = f + 2;
+   }
+   return empujados;
+ }
+@@ -666,16 +672,15 @@ bool RenderDk::CalcularEntrada(const PeticionDibujo& p, EntradaVerticesDk& entra
+         }
+         entrada.ranuras_manuales.push_back(ranura);
+       }
+-      EntradaVerticesDk::Manual m;
+-      m.k = uint32_t(&elemento - vs.elementos.data());
+-      m.ranura = ranura;
+-      m.formato = formato;
+-      m.offset = uint32_t(offset);
+-      m.zancada = zancada;
+-      m.remapeo = CodigoRemapeo(original, d1 & 0xFFF);
+-      m.con_signo = (d1 >> 12) & 0x1;
+-      m.entero = (d1 >> 13) & 0x1;
+-      entrada.manuales.push_back(m);
++      if (!entrada.manuales) entrada.manuales = std::make_unique<EntradaVerticesDk::DescriptoresManuales>();
++      const size_t k = size_t(&elemento - vs.elementos.data());
++      if (k < 16) {
++        uint32_t* descriptor = entrada.manuales->palabras.data() + k * 4;
++        descriptor[0] = b | (formato << 8) | (((d1 >> 12) & 3) << 16);
++        descriptor[1] = uint32_t(offset);
++        descriptor[2] = zancada;
++        descriptor[3] = CodigoRemapeo(original, d1 & 0xFFF);
++      }
+       continue;
+     }
+     const int32_t ubicacion = UbicacionDeUso(elemento.uso, elemento.indice_uso);
+@@ -2379,16 +2384,18 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // scene's pass. It may be moved past a draw that is opaque and writes depth (the depth test then discards the sky
+   // exactly where that draw painted); the first draw that is not, a pass change or a copy emits it first.
+   bool opaco_en_todos = true;
+-  for (uint32_t i = 0; i < 4 && opaco_en_todos; ++i) {
+-    const uint32_t mascara_i = (mascaras >> (i * 4)) & 0xF;
+-    if (!mascara_i) {
+-      continue;
+-    }
+-    const uint32_t m = r[kMezcla[i]];
+-    const bool color_directo = (m & 0x1F) == 1 && ((m >> 8) & 0x1F) == 0 && ((m >> 5) & 0x7) == 0;
+-    const bool alfa_directo = ((m >> 16) & 0x1F) == 1 && ((m >> 24) & 0x1F) == 0 && ((m >> 21) & 0x7) == 0;
+-    if (((mascara_i & 0x7) && !color_directo) || ((mascara_i & 0x8) && !alfa_directo)) {
+-      opaco_en_todos = false;
++  if (clase.cielo || cielo_pendiente_) {
++    for (uint32_t i = 0; i < 4 && opaco_en_todos; ++i) {
++      const uint32_t mascara_i = (mascaras >> (i * 4)) & 0xF;
++      if (!mascara_i) {
++        continue;
++      }
++      const uint32_t m = r[kMezcla[i]];
++      const bool color_directo = (m & 0x1F) == 1 && ((m >> 8) & 0x1F) == 0 && ((m >> 5) & 0x7) == 0;
++      const bool alfa_directo = ((m >> 16) & 0x1F) == 1 && ((m >> 24) & 0x1F) == 0 && ((m >> 21) & 0x7) == 0;
++      if (((mascara_i & 0x7) && !color_directo) || ((mascara_i & 0x8) && !alfa_directo)) {
++        opaco_en_todos = false;
++      }
+     }
+   }
+   const bool prueba_z_dibujo = (control_profundidad >> 1) & 0x1;
+@@ -2802,7 +2809,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   }
+   // The fetches the shader does itself (EntradaVerticesDk::manuales): each buffer whole, as a storage buffer (its
+   // words in host order, as the vertex buffers), and the descriptors in uniform buffer 3 of the vertex stage.
+-  if (!entrada->manuales.empty()) {
++  if (entrada->manuales) {
+     for (size_t b = 0; b < entrada->ranuras_manuales.size(); ++b) {
+       const uint32_t d0 = r[kRegFetch + entrada->ranuras_manuales[b] * 2];
+       const uint32_t d1 = r[kRegFetch + entrada->ranuras_manuales[b] * 2 + 1];
+@@ -2814,63 +2821,50 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+       const uint8_t* datos = memoria_->TranslatePhysical(uint32_t(direccion));
+       const auto orden = static_cast<xenos::Endian>(d1 & 0x3);
+-      // Ring thread only. Every 2^14 binds: how many bytes these buffers had and how many were copied.
+       static uint64_t manuales_binds = 0, manuales_bytes = 0, manuales_copiados = 0;
+-      manuales_bytes += bytes;
+-      if ((++manuales_binds & 0x3FFF) == 0) {
+-        REXLOG_INFO("[deko3d] bufers leidos por el shader: {} enlaces, {:.1f} MB, {:.1f} MB copiados", manuales_binds,
+-                    manuales_bytes / 1048576.0, manuales_copiados / 1048576.0);
+-      }
+-      // The whole buffer for each draw: Max Payne 3's cutscenes bind the same large buffers draw after draw (42 MB of
+-      // uploads a frame, 15 us a draw on the ring in run 29). Within a work it is bound again, not copied (the dedupe,
+-      // its own order bit: these are storage buffers). Not kept across frames in the geometry store: Max's jacket cloth
+-      // is one of these buffers, rewritten by the CPU every frame, and the store's trust (nfsmw_dk_geometria_confianza)
+-      // could bind last frame's content after it held still for a while.
+-      if (REXCVAR_GET(x360_vertices_manuales_reusados) && bytes >= 4096) {
+-        uint64_t ya = 0;
+-        const uint32_t orden_dedupe = uint32_t(orden) | 0x200u;
+-        if (dedupe_.Buscar(uint64_t(reinterpret_cast<uintptr_t>(datos)), bytes, orden_dedupe, ya)) {
+-          dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), DkGpuAddr(ya), bytes);
+-          continue;
+-        }
+-        const deko::Subida s = nucleo_.Reservar(bytes, 16);
+-        if (!s) {
+-          return Rechazar(13, "sin sitio en el anillo de subida");
++      const bool reusar = REXCVAR_GET(x360_vertices_manuales_reusados) && bytes >= 4096;
++      // DedupeVertices stores only the two endian bits. Use a separate address range so an integer-converted
++      // vertex binding at the same guest address can never supply bytes to a raw SSBO. Include the frame since
++      // this ring cache normally expires at a work change or guest wait.
++      const uint64_t clave_anillo = (uint64_t(1) << 60) | ((fotograma_ & 0x7FFFFFFFull) << 29) | direccion;
++      uint64_t gpu = 0;
++      if (!reusar || !dedupe_.Buscar(clave_anillo, bytes, uint32_t(orden), gpu)) {
++        const auto manual = reusar ? geometria_.BuscarManual(datos, bytes, uint32_t(orden))
++                                   : deko::AlmacenGeometria::ResultadoManual{};
++        gpu = manual.gpu;
++        if (manual.destino) {
++          CopiarVertices(TrabajoCopia{manual.origen, manual.destino, bytes / 4, orden});
++          manuales_copiados += bytes;
++        } else if (!gpu) {
++          const deko::Subida s = nucleo_.Reservar(bytes, 16);
++          if (!s) return Rechazar(13, "sin sitio en el anillo de subida");
++          CopiarVertices(TrabajoCopia{datos, s.cpu, bytes / 4, orden});
++          manuales_copiados += bytes;
++          gpu = s.gpu;
+         }
+-        CopiarVertices(TrabajoCopia{datos, s.cpu, bytes / 4, orden});
+-        manuales_copiados += bytes;
+-        dedupe_.Anotar(uint64_t(reinterpret_cast<uintptr_t>(datos)), bytes, orden_dedupe, uint64_t(s.gpu));
+-        dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), s.gpu, bytes);
+-        continue;
+-      }
+-      const deko::Subida s = nucleo_.Reservar(bytes, 16);
+-      if (!s) {
+-        return Rechazar(13, "sin sitio en el anillo de subida");
++        // Every persistent hit is stamped with this work. None of its blocks can be evicted within this frame.
++        if (reusar) dedupe_.Anotar(clave_anillo, bytes, uint32_t(orden), gpu);
+       }
+-      CopiarVertices(TrabajoCopia{datos, s.cpu, bytes / 4, orden});
+-      manuales_copiados += bytes;
+-      dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), s.gpu, bytes);
+-    }
+-    const deko::Subida descriptores = nucleo_.Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+-    if (!descriptores) {
+-      return Rechazar(13, "sin sitio en el anillo de subida");
+-    }
+-    std::array<uint32_t, 64> v{};
+-    for (const EntradaVerticesDk::Manual& m : entrada->manuales) {
+-      if (m.k >= 16) {
+-        continue;
+-      }
+-      uint32_t b = 0;
+-      while (entrada->ranuras_manuales[b] != m.ranura) {
+-        ++b;
+-      }
+-      v[m.k * 4 + 0] = b | (m.formato << 8) | (uint32_t(m.con_signo) << 16) | (uint32_t(m.entero) << 17);
+-      v[m.k * 4 + 1] = m.offset;
+-      v[m.k * 4 + 2] = m.zancada;
+-      v[m.k * 4 + 3] = m.remapeo;
+-    }
+-    std::memcpy(descriptores.cpu, v.data(), sizeof(v));
+-    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 3, descriptores.gpu, 256);
++      dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), gpu, bytes);
++      manuales_bytes += bytes;
++      if ((++manuales_binds & 0x3FFF) == 0) {
++        const auto& m = geometria_.manuales();
++        REXLOG_INFO("[deko3d] bufers leidos por el shader: {} enlaces, {:.1f} MB, {:.1f} MB copiados; "
++                    "entre fotogramas {} aciertos exactos ({:.1f} MB), {} admisiones, {} cambios",
++                    manuales_binds, manuales_bytes / 1048576.0, manuales_copiados / 1048576.0,
++                    m.aciertos, m.bytes_aciertos / 1048576.0, m.admitidos, m.cambios);
++      }
++    }
++    // The input layout is immutable. Its upload stays valid until the current work retires.
++    auto& descriptores = *entrada->manuales;
++    if (descriptores.trabajo != trabajo_) {
++      const auto subida = nucleo_.Reservar(sizeof(descriptores.palabras), DK_UNIFORM_BUF_ALIGNMENT);
++      if (!subida) return Rechazar(13, "sin sitio en el anillo de subida");
++      std::memcpy(subida.cpu, descriptores.palabras.data(), sizeof(descriptores.palabras));
++      descriptores.gpu = subida.gpu;
++      descriptores.trabajo = trabajo_;
++    }
++    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 3, descriptores.gpu, sizeof(descriptores.palabras));
+   }
+   cortar_etapa(3);
+   DkGpuAddr dir_indices = 0;
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index 440516ef..4152d147 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -137,16 +137,13 @@ layout(std140, binding = 0) uniform Transferencia {
+   ivec4 destino;
+   ivec4 origen;
+   ivec4 tejas;
+-  ivec4 mapa; // aligned rows, source offset in sample rows, reciprocal tile pitch, reserved
++  ivec4 mapa; // aligned X scale (zero for tiles), source pixel row offset, reciprocal tile pitch, aligned Y scale
+ } t;
+ 
+ // Samples of one pixel never straddle an EDRAM tile: 40/80 columns and
+ // 16 rows are multiples of both sample grid dimensions.
+ ivec2 MuestraAlineada(ivec2 pixel) {
+-  if (t.tejas.w == 2) return pixel;
+-  ivec2 d = ivec2(t.destino.z >> 1, t.destino.z >> 5) & 1;
+-  ivec2 o = ivec2(t.origen.z >> 1, t.origen.z >> 5) & 1;
+-  return ((pixel << d) + ivec2(0, t.mapa.y)) >> o;
++  return ((pixel * t.mapa.xw) >> 1) + ivec2(0, t.mapa.y);
+ }
+ 
+ ivec2 PrimeraMuestra(ivec2 pixel) {
+@@ -240,6 +237,14 @@ vec4 Leer(ivec2 p) {
+ }
+ 
+ void main() {
++#ifdef REINTERPRETAR_CERO
++  // Desempaquetar returns zero for any bits reinterpreted as f6/f14.
++  // At 1x, each 32-bit tile covers 80x16 destination pixels.
++  uvec2 pixel = uvec2(gl_FragCoord.xy);
++  uint tile = uint(t.destino.x) + (pixel.y / 16u) * uint(t.destino.y) + pixel.x / 80u;
++  if (((tile - uint(t.tejas.x)) & 2047u) >= uint(t.tejas.y)) discard;
++  color = vec4(0.0);
++#else
+   ivec2 p = PrimeraMuestra(ivec2(gl_FragCoord.xy));
+   if (p.x < 0) discard;
+ #ifdef UNA_MUESTRA
+@@ -255,6 +260,7 @@ void main() {
+   }
+   color = sum / float(sx * sy);
+ #endif
++#endif
+ }
+ )";
+ 
+@@ -298,7 +304,6 @@ void main() {
+ #else
+   ivec2 p = PrimeraMuestra(ivec2(gl_FragCoord.xy));
+   if (p.x < 0) discard;
+-#endif
+   if (t.tejas.z > 0) {
+     // destino.w bit 8: the stencil is not the source's but GTA IV's restore rule, 0xFF where there is depth, 0x80
+     // where there is none (the sky).
+@@ -308,6 +313,7 @@ void main() {
+       discard;
+     }
+   }
++#endif
+   gl_FragDepth = texelFetch(fuente, p, 0).r;
+ }
+ )";
+@@ -378,17 +384,25 @@ void RenderDk::EdramPreparar(ImagenDk& vista, uint32_t filas, bool sin_borrados_
+                         (vista.sin_resolver && vista.copiada_en == fotograma_ && !vista.profundidad &&
+                          REXCVAR_GET(x360_edram_frontal_sin_borrados));
+   for (uint32_t k = 0; k < n;) {
+-    const TejaEdram& t = tejas[(vista.edram_base + k) & (kTejas - 1)];
+-    if (!t.dueno || t.dueno == &vista || vista.edram_versiones[k] == t.version) {
++    const uint32_t indice = (vista.edram_base + k) & (kTejas - 1);
++    ImagenDk* dueno = tejas[indice].dueno;
++    if (!dueno || dueno == &vista) {
++      k += tejas.Tramo(indice);
++      continue;
++    }
++    if (vista.edram_versiones[k] == tejas[indice].version) {
+       ++k;
+       continue;
+     }
+-    ImagenDk* dueno = t.dueno;
+     uint32_t fin = k + 1;
+     while (fin < n) {
+-      const TejaEdram& u = tejas[(vista.edram_base + fin) & (kTejas - 1)];
+-      if (u.dueno != dueno || vista.edram_versiones[fin] == u.version) break;
+-      ++fin;
++      const uint32_t i = (vista.edram_base + fin) & (kTejas - 1);
++      const TejaEdram& u = tejas[i];
++      if (u.dueno != dueno) break;
++      const uint32_t limite = std::min(n, fin + tejas.Tramo(i));
++      const uint32_t* versiones = vista.edram_versiones.data();
++      fin = uint32_t(std::find(versiones + fin, versiones + limite, u.version) - versiones);
++      if (fin < limite) break;
+     }
+     if (!preparada) {
+       // What the view holds must be its own content before part of it is replaced: a clear asked for earlier, the
+@@ -397,23 +411,29 @@ void RenderDk::EdramPreparar(ImagenDk& vista, uint32_t filas, bool sin_borrados_
+       RestaurarContenido(vista, true);
+       HacerBorradoPendiente(vista);
+     }
++    const TejaEdram& t = tejas[indice];
+     if (edram_diag_) {
+       REXLOG_INFO("[edram-diag] preparar {} (filas {}): tejas {}-{} de {} (version {}, la vista tenia {})", Vista(vista),
+                   filas, k, fin - 1, Vista(*dueno), t.version, vista.edram_versiones[k]);
+     }
+     // A clear's tiles, all of one claim: a clear of the same rows here (a transfer draw costs 9 for depth).
+     bool una_borrada = t.borrada;
+-    for (uint32_t j = k + 1; j < fin && una_borrada; ++j) {
+-      const TejaEdram& u = tejas[(vista.edram_base + j) & (kTejas - 1)];
++    for (uint32_t j = k + 1; j < fin && una_borrada;) {
++      const uint32_t i = (vista.edram_base + j) & (kTejas - 1);
++      const TejaEdram& u = tejas[i];
+       una_borrada = u.borrada && u.version == t.version;
++      j += tejas.Tramo(i);
+     }
+     if (una_borrada && proteger && dueno->edram_base != vista.edram_base) {
+       ++borrados_ajenos_saltados_;  // the frame being resolved keeps what it drew
+     } else if (!una_borrada || !EdramBorrarComo(*dueno, t, vista, k, fin - k)) {
+       EdramTransferir(*dueno, vista, k, fin - k);
+     }
+-    for (uint32_t j = k; j < fin; ++j) {
+-      vista.edram_versiones[j] = tejas[(vista.edram_base + j) & (kTejas - 1)].version;
++    for (uint32_t j = k; j < fin;) {
++      const uint32_t i = (vista.edram_base + j) & (kTejas - 1);
++      const uint32_t cuantos = std::min(fin - j, tejas.Tramo(i));
++      std::fill_n(vista.edram_versiones.begin() + j, cuantos, tejas[i].version);
++      j += cuantos;
+     }
+     k = fin;
+   }
+@@ -422,6 +442,25 @@ void RenderDk::EdramPreparar(ImagenDk& vista, uint32_t filas, bool sin_borrados_
+   }
+ }
+ 
++void RenderDk::MapaTejas::Asignar(uint32_t base, uint32_t cantidad, const TejaEdram& t) {
++  while (cantidad) {
++    const uint32_t desplazamiento = base % kGrupo;
++    const uint32_t n = std::min(cantidad, kGrupo - desplazamiento);
++    TejaEdram& grupo = grupos[base / kGrupo];
++    if (n == kGrupo) {
++      grupo = t;
++    } else {
++      if (grupo.dueno) {
++        std::fill_n(sueltas.begin() + base - desplazamiento, kGrupo, grupo);
++        grupo.dueno = nullptr;
++      }
++      std::fill_n(sueltas.begin() + base, n, t);
++    }
++    base = (base + n) % kTejasEdram;
++    cantidad -= n;
++  }
++}
++
+ void RenderDk::EdramReclamar(ImagenDk& vista, uint32_t filas, const float* borrado) {
+   if (!EdramActiva() || !vista.edram_bpp || vista.edram_versiones.empty()) return;
+   auto& tejas = vista.profundidad ? tejas_z_ : tejas_color_;
+@@ -437,14 +476,10 @@ void RenderDk::EdramReclamar(ImagenDk& vista, uint32_t filas, const float* borra
+     REXLOG_INFO("[edram-diag] reclamo {}: filas {}, tejas {:03X}+{}, version {}{}", Vista(vista), filas,
+                 vista.edram_base, n, version, borrado ? " (borrado)" : "");
+   }
+-  for (uint32_t k = 0; k < n; ++k) {
+-    TejaEdram& t = tejas[(vista.edram_base + k) & (kTejas - 1)];
+-    t.dueno = &vista;
+-    t.version = version;
+-    t.borrada = borrado != nullptr;
+-    if (borrado) std::copy(borrado, borrado + 4, t.valor);
+-    vista.edram_versiones[k] = version;
+-  }
++  TejaEdram t{&vista, version, borrado != nullptr, {}};
++  if (borrado) std::copy_n(borrado, 4, t.valor);
++  tejas.Asignar(vista.edram_base, n, t);
++  std::fill_n(vista.edram_versiones.begin(), n, version);
+ }
+ 
+ // A 4x view resolved from tiles that one 1x view of the same base, format and twice the pitch holds, all of them
+@@ -457,17 +492,17 @@ ImagenDk* RenderDk::EdramVistaReducible(const ImagenDk& vista, uint32_t filas) {
+     return nullptr;
+   }
+   const uint32_t n = TejasDeFilas(vista, std::min(filas, vista.alto));
+-  ImagenDk* dueno = nullptr;
+-  for (uint32_t k = 0; k < n; ++k) {
+-    ImagenDk* d = tejas_color_[(vista.edram_base + k) & (kTejas - 1)].dueno;
+-    if (!d || (dueno && d != dueno)) return nullptr;
+-    dueno = d;
+-  }
++  ImagenDk* dueno = n ? tejas_color_[vista.edram_base].dueno : nullptr;
+   if (!dueno || dueno == &vista || dueno->edram_msaa != 0 || dueno->edram_base != vista.edram_base ||
+       dueno->edram_pitch != 2 * vista.edram_pitch || dueno->edram_formato != vista.edram_formato ||
+       dueno->formato != vista.formato || dueno->alto < 2 * std::min(filas, vista.alto)) {
+     return nullptr;
+   }
++  for (uint32_t k = 0; k < n;) {
++    const uint32_t i = (vista.edram_base + k) & (kTejas - 1);
++    if (tejas_color_[i].dueno != dueno) return nullptr;
++    k += tejas_color_.Tramo(i);
++  }
+   return dueno;
+ }
+ 
+@@ -746,7 +781,8 @@ bool RenderDk::EdramShaders() {
+     REXLOG_ERROR("[edram] no se pudieron compilar las transferencias: {} / {}", c.log, z.log);
+     return false;
+   }
+-  const char* const formatos[] = {"", "#define RG16_A_RGBA8\n", "#define RGBA8_A_RG16\n"};
++  const char* const formatos[] = {"", "#define RG16_A_RGBA8\n", "#define RGBA8_A_RG16\n",
++                                  "#define REINTERPRETAR_CERO\n"};
+   for (size_t i = 0; i < edram_color_simple_.size(); ++i) {
+     const auto fs = compilador_.Compilar(false, std::string(kFsEdramComun) + "#define UNA_MUESTRA\n" +
+                                                  formatos[i] + kFsEdramColor);
+@@ -848,10 +884,17 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+       desde_o % go.tejas_fila == 0 && cuantas % gd.tejas_fila == 0 && desde + cuantas <= kTejas &&
+       desde_o + cuantas <= kTejas;
+   const int32_t delta_filas = (int32_t(desde_o / go.tejas_fila) - int32_t(desde / gd.tejas_fila)) * 16;
++  // Whole tile rows map by an exact scale of 1/2, 1 or 2 on each axis.
++  // The row displacement is divisible by both source sample-grid heights.
++  const int32_t escala_x = filas_alineadas ? (por_pixel ? 2 : int32_t(2 * gd.sx / go.sx)) : 0;
++  const int32_t escala_y = por_pixel ? 2 : int32_t(2 * gd.sy / go.sy);
++  const int32_t offset_y = por_pixel ? 0 : delta_filas / int32_t(go.sy);
+   const bool rgba8_a_rg16 = edram_rgba8_a_rg16_1x_valido_ && !z && gd.sx == 1 && gd.sy == 1 &&
+       go.sx == 1 && go.sy == 1 && gd.ancho_teja == 80 && go.ancho_teja == 80 && go.tejas_fila <= 1024 && origen.edram_formato == 0 &&
+       destino.edram_formato == 4 && origen.formato == DkImageFormat_RGBA8_Unorm &&
+       destino.formato == DkImageFormat_RG16_Float;
++  const bool reinterpretar_cero = reinterpretar && gd.sx == 1 && gd.sy == 1 && gd.ancho_teja == 80 &&
++      (destino.edram_formato == 6 || destino.edram_formato == 14) && edram_simple_valido_[3];
+   const uint32_t reciproco = rgba8_a_rg16 ? ((1u << 21) + go.tejas_fila - 1) / go.tejas_fila
+                                           : 65536u / go.tejas_fila;
+   const int32_t u[16] = {int32_t(destino.edram_base), int32_t(gd.tejas_fila),
+@@ -860,17 +903,22 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+                          int32_t(origen.edram_base), int32_t(go.tejas_fila),
+                          int32_t(go.sx | (go.sy << 4) | (go.ancho_teja << 8)), int32_t(origen.edram_formato),
+                          int32_t((destino.edram_base + desde) & (kTejas - 1)), int32_t(cuantas),
+-                         reinterpretar ? 1 : 0, por_pixel ? 2 : 1, int32_t(filas_alineadas), delta_filas,
+-                         int32_t(reciproco), 0};
++                         reinterpretar ? 1 : 0, por_pixel ? 2 : 1, escala_x, offset_y,
++                         int32_t(reciproco), escala_y};
+   std::memcpy(ubo.cpu, u, sizeof(u));
+   const uint32_t ranura = VistaDe(origen, 0x688, z ? 0 : 0x688);
+   const bool estencil = z && REXCVAR_GET(x360_edram_estencil);
+   // The stencil bit passes only for a source that ever held a stencil other than 0 (the first draw zeroes it).
+   const bool estencil_bits = estencil && origen.edram_estencil;
++  // The aligned shader only writes the initial depth. A subsequent bit pass
++  // either binds its own stencil shader or needs the general shader from the start.
++  const bool z_alineada = z && filas_alineadas && edram_z_filas_valido_ &&
++                          (!estencil_bits || (edram_fs_estencil_valido_ && !edram_estencil_de_z_));
+   const uint32_t ranura_estencil = estencil ? VistaEstencil(origen) : 0;
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+-  PerfilCopia(rgba8_a_rg16 ? "EDRAM RGBA8 a RG16 1x" : z && filas_alineadas ? "EDRAM profundidad filas alineadas" : !z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
++  PerfilCopia(reinterpretar_cero ? "EDRAM reinterpretado a cero" : rgba8_a_rg16 ? "EDRAM RGBA8 a RG16 1x"
++              : z_alineada ? "EDRAM profundidad filas alineadas" : !z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
+               : estencil_bits ? "EDRAM profundidad + stencil"
+                               : "EDRAM profundidad",
+               &origen, &destino, ancho, y1 - y0, UINT32_MAX, y0);
+@@ -927,9 +975,9 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+   const DkShader* fs = z ? &fs_edram_z_ : &fs_edram_color_;
+-  if (z && filas_alineadas && edram_z_filas_valido_) fs = &fs_edram_z_filas_;
++  if (z_alineada) fs = &fs_edram_z_filas_;
+   if (!z && gd.sx == 1 && gd.sy == 1) {
+-    const unsigned modo = origen.edram_formato == 4 && destino.edram_formato == 0 ? 1 :
++    const unsigned modo = reinterpretar_cero ? 3 : origen.edram_formato == 4 && destino.edram_formato == 0 ? 1 :
+                           origen.edram_formato == 0 && destino.edram_formato == 4 ? 2 : 0;
+     if (edram_simple_valido_[modo]) fs = &edram_color_simple_[modo];
+   }
+diff --git a/src/x360/deko/geometria.cpp b/src/x360/deko/geometria.cpp
+index 205ab4af..f12ffa8d 100644
+--- a/src/x360/deko/geometria.cpp
++++ b/src/x360/deko/geometria.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <new>
+ 
+ #include <rex/ui/deko3d/nucleo.h>
+ #include <rex/cvar.h>
+@@ -19,6 +20,9 @@ REXCVAR_DEFINE_INT32(nfsmw_dk_geometria_confianza, 4, "NFSMW",
+                      "Gears of War 2: la huella de la geometria era un 9 % del hilo del anillo")
+     .range(1, 8);
+ 
++REXCVAR_DEFINE_BOOL(x360_vertices_manuales_entre_fotogramas, true, "X360",
++                    "Guarda bufers de dsVfetch entre fotogramas y compara cada byte antes de reutilizarlos");
++
+ namespace rex::deko3d {
+ 
+ namespace {
+@@ -131,6 +135,9 @@ void AlmacenGeometria::Destruir() {
+   gpu_ = 0;
+   tabla_.clear();
+   rapida_.fill({});
++  for (auto& m : manuales_) m = {};
++  bytes_manuales_ = 0;
++  estadisticas_manuales_ = {};
+   libres_.clear();
+   pendientes_.clear();
+   bytes_usados_ = 0;
+@@ -368,28 +375,118 @@ void AlmacenGeometria::Usar(Entrada* e, uint64_t trabajo) {
+   }
+ }
+ 
+-bool AlmacenGeometria::Reservar(uint32_t bytes, Entrada& e) {
+-  const uint32_t tam = Redondear(bytes);
+-  for (int pasada = 0; pasada < 2; ++pasada) {
+-    for (size_t k = 0; k < libres_.size(); ++k) {
+-      auto& [inicio, largo] = libres_[k];
+-      if (largo < tam) {
+-        continue;
++void AlmacenGeometria::SoltarManual(Manual& m) {
++  bytes_manuales_ -= m.bloque.tam;
++  m.sombra.reset();
++  SoltarBloque(m.bloque);  // the GPU may still be reading it even after we discard the CPU snapshot
++}
++
++AlmacenGeometria::ResultadoManual AlmacenGeometria::BuscarManual(const uint8_t* datos, uint32_t bytes, uint32_t orden) {
++  if (!activo() || !REXCVAR_GET(x360_vertices_manuales_entre_fotogramas) || bytes < 4096 || bytes > kTopeManual) {
++    return {};
++  }
++  const uint64_t direccion = reinterpret_cast<uintptr_t>(datos);
++  Manual& m = manuales_[Clave(direccion, bytes, orden) % manuales_.size()];
++  Entrada& e = m.bloque;
++  if (e.datos != direccion || e.bytes != bytes || e.modo != orden) {
++    // Don't evict an active range on a direct-map collision. The other range still has the work's upload dedupe.
++    if (e.bytes && e.fotograma + 2 > fotograma_) return {};
++    SoltarManual(m);
++    e = {};
++    e.datos = direccion;
++    e.bytes = bytes;
++    e.modo = orden;
++  }
++  const uint64_t anterior = e.fotograma;
++  e.fotograma = fotograma_;
++  if (e.tam) {
++    if (e.epoca != epoca_) {
++      if (std::memcmp(m.sombra.get(), datos, bytes) != 0) {
++        ++estadisticas_manuales_.cambios;
++        SoltarManual(m);
++        e.volatil_hasta = fotograma_ + kFotogramasVolatil;
++        return {};
+       }
+-      e.offset = inicio;
+-      e.tam = tam;
+-      inicio += tam;
+-      largo -= tam;
+-      if (!largo) {
+-        libres_.erase(libres_.begin() + std::ptrdiff_t(k));
++      if (anterior != fotograma_) {
++        ++estadisticas_manuales_.aciertos;
++        estadisticas_manuales_.bytes_aciertos += bytes;
+       }
+-      bytes_usados_ += tam;
+-      return true;
+     }
+-    if (pasada == 0) {
+-      Desalojar(tam);
++    e.epoca = epoca_;
++    e.trabajo = trabajo_abierto_;
++    return {gpu_ + e.offset};
++  }
++  if (e.volatil_hasta > fotograma_ || anterior == fotograma_) return {};
++  // This cheap probe only decides whether a second sighting merits admission. A new GPU block always comes
++  // from a fresh complete snapshot, including when a changing buffer happens to pass this probe.
++  if (e.volatil_hasta) {
++    // A formerly resident buffer changed. Probe it on two consecutive sightings after the cooldown. Checking the
++    // whole range here prevents a cloth buffer that changes outside the cheap probe from being admitted repeatedly.
++    const uint64_t huella = XXH3_64bits(datos, bytes);
++    if (!e.cambios) {
++      e.huella = huella;
++      e.cambios = 1;
++      return {};
++    }
++    e.cambios = 0;
++    if (huella != e.huella) {
++      e.volatil_hasta = fotograma_ + kFotogramasVolatil;
++      return {};
++    }
++    e.volatil_hasta = 0;
++  } else {
++    uint64_t muestra[3];
++    std::memcpy(&muestra[0], datos, 8);
++    std::memcpy(&muestra[1], datos + bytes / 2, 8);
++    std::memcpy(&muestra[2], datos + bytes - 8, 8);
++    const uint64_t huella = XXH3_64bits(muestra, sizeof(muestra));
++    if (!anterior || huella != e.huella) {
++      e.huella = huella;
++      if (anterior) e.volatil_hasta = fotograma_ + kFotogramasVolatil;
++      return {};
+     }
+   }
++  // Manual ranges take free space only, with an independent budget for the CPU shadows. When the main store
++  // comes under pressure it can drop these blocks. Neither path waits for the GPU.
++  const uint32_t tam = Redondear(bytes);
++  if (tam > kTopeManual - bytes_manuales_ || !ReservarLibre(tam, e)) return {};
++  m.sombra.reset(new (std::nothrow) uint8_t[bytes]);
++  if (!m.sombra) {
++    SoltarBloque(e);
++    return {};
++  }
++  bytes_manuales_ += tam;
++  std::memcpy(m.sombra.get(), datos, bytes);
++  e.epoca = epoca_;
++  e.trabajo = trabajo_abierto_;
++  ++estadisticas_manuales_.admitidos;
++  return {gpu_ + e.offset, m.sombra.get(), cpu_ + e.offset};
++}
++
++bool AlmacenGeometria::ReservarLibre(uint32_t tam, Entrada& e) {
++  for (size_t k = 0; k < libres_.size(); ++k) {
++    auto& [inicio, largo] = libres_[k];
++    if (largo < tam) continue;
++    e.offset = inicio;
++    e.tam = tam;
++    inicio += tam;
++    largo -= tam;
++    if (!largo) libres_.erase(libres_.begin() + std::ptrdiff_t(k));
++    bytes_usados_ += tam;
++    return true;
++  }
++  return false;
++}
++
++bool AlmacenGeometria::Reservar(uint32_t bytes, Entrada& e) {
++  const uint32_t tam = Redondear(bytes);
++  if (ReservarLibre(tam, e)) return true;
++  if (bytes_manuales_) {
++    SoltarManualesAntiguos();
++    if (ReservarLibre(tam, e)) return true;
++  }
++  Desalojar(tam);
++  if (ReservarLibre(tam, e)) return true;
+   ++estadisticas_.sin_sitio;
+   return false;
+ }
+@@ -455,7 +552,14 @@ void AlmacenGeometria::Desalojar(uint32_t necesarios) {
+   }
+ }
+ 
++void AlmacenGeometria::SoltarManualesAntiguos() {
++  for (auto& m : manuales_) {
++    if (m.bloque.tam && m.bloque.fotograma + 2 <= fotograma_) SoltarManual(m);
++  }
++}
++
+ void AlmacenGeometria::Barrer() {
++  SoltarManualesAntiguos();
+   rapida_.fill({});
+   // Entries without a block nobody asked for in a while (the first sightings of one-off ranges).
+   for (auto it = tabla_.begin(); it != tabla_.end();) {

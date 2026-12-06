@@ -1,0 +1,224 @@
+diff --git a/include/rex/x360/deko/limites_sombra.h b/include/rex/x360/deko/limites_sombra.h
+index c960ee90..a5e8ad3d 100644
+--- a/include/rex/x360/deko/limites_sombra.h
++++ b/include/rex/x360/deko/limites_sombra.h
+@@ -2,6 +2,9 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ namespace rex::x360 {
+ 
+@@ -13,6 +16,41 @@ struct LimitesSombra {
+ // Bound each multiply-add separately in world and clip space. The outward
+ // allowance covers float rounding, cancellation, and denormals on the GPU.
+ inline bool FueraDelFoco(const LimitesSombra& box, const float* world, const float* shadow, bool recortar_z = false) {
++#if defined(__aarch64__)
++  // Calculate the same outward intervals for all four columns at once.
++  auto transform = [](const float* m, float32x4_t low, float32x4_t high, float32x4_t& lo, float32x4_t& hi) {
++    lo = hi = vld1q_f32(m + 12);
++    float32x4_t scale = vabsq_f32(lo);
++    auto row = [&](float32x4_t r, float32x4_t x, float32x4_t y) {
++      const auto a = vmulq_f32(r, x), b = vmulq_f32(r, y);
++      lo = vaddq_f32(lo, vminq_f32(a, b));
++      hi = vaddq_f32(hi, vmaxq_f32(a, b));
++      scale = vaddq_f32(scale, vmaxq_f32(vabsq_f32(a), vabsq_f32(b)));
++    };
++    row(vld1q_f32(m), vdupq_laneq_f32(low, 0), vdupq_laneq_f32(high, 0));
++    row(vld1q_f32(m + 4), vdupq_laneq_f32(low, 1), vdupq_laneq_f32(high, 1));
++    row(vld1q_f32(m + 8), vdupq_laneq_f32(low, 2), vdupq_laneq_f32(high, 2));
++    const auto pad = vmulq_n_f32(vaddq_f32(scale, vdupq_n_f32(1.0f)), 0.00001f);
++    lo = vsubq_f32(lo, pad);
++    hi = vaddq_f32(hi, pad);
++  };
++  auto xyz = [](const float* p) { return vcombine_f32(vld1_f32(p), vdup_n_f32(p[2])); };
++  float32x4_t scene_lo, scene_hi, lo, hi;
++  transform(world, xyz(box.min), xyz(box.max), scene_lo, scene_hi);
++  transform(shadow, scene_lo, scene_hi, lo, hi);
++  const float w0 = vgetq_lane_f32(lo, 3), w1 = vgetq_lane_f32(hi, 3);
++  // A nonfinite world axis propagates to all clip intervals, even with a zero coefficient.
++  if (!std::isfinite(w0) || !std::isfinite(w1)) return false;
++  if (w1 < 0) return true;
++  const float edge = w1 + std::max(std::abs(w0), w1) / 32.0f;
++  auto outside = vorrq_u32(vcgtq_f32(lo, vdupq_n_f32(edge)), vcltq_f32(hi, vdupq_n_f32(-edge)));
++  const auto finite = vcltq_u32(vreinterpretq_u32_f32(vmaxq_f32(vabsq_f32(lo), vabsq_f32(hi))),
++                                vdupq_n_u32(0x7f800000));
++  outside = vandq_u32(outside, finite);
++  if (vmaxv_u32(vget_low_u32(outside))) return true;
++  return recortar_z && vgetq_lane_u32(finite, 2) &&
++         (vgetq_lane_f32(hi, 2) < 0 || vgetq_lane_f32(lo, 2) > w1);
++#else
+   auto transform = [](const LimitesSombra& in, const float* matrix, int col, float& lo, float& hi) {
+     lo = hi = matrix[12 + col];
+     float scale = std::abs(lo);
+@@ -43,6 +81,7 @@ inline bool FueraDelFoco(const LimitesSombra& box, const float* world, const flo
+   // The clipped Direct3D path uses deko's [0,w] clip volume without depth clamp.
+   float z0, z1;
+   return recortar_z && transform(scene, shadow, 2, z0, z1) && (z1 < 0 || z0 > w1);
++#endif
+ }
+ 
+ }  // namespace rex::x360
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index c965dd53..3dd496f8 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -1053,6 +1053,28 @@ class RenderDk final : public DestinosNativos {
+     uint32_t n_texturas = 0;
+     DkGpuAddr ubo[3] = {};
+   } g_;
++  // Vertex, index and shader storage bindings last emitted on the current command list.
++  struct EnlacesGeometria {
++    std::array<DkBufExtents, 16> vertices{};
++    std::array<DkBufExtents, 4> manuales{};
++    uint32_t vertices_validos = 0, manuales_validos = 0;
++    DkGpuAddr indices = DK_GPU_ADDR_INVALID, descriptores = DK_GPU_ADDR_INVALID;
++    DkIdxFormat formato = DkIdxFormat_Uint16;
++
++    void Olvidar() {
++      vertices_validos = manuales_validos = 0;
++      indices = descriptores = DK_GPU_ADDR_INVALID;
++    }
++
++    static bool Actualizar(DkBufExtents& previo, uint32_t& validos, uint32_t ranura, DkBufExtents nuevo) {
++      const auto bit = 1u << ranura;
++      if ((validos & bit) && previo.addr == nuevo.addr && previo.size == nuevo.size) return false;
++      previo = nuevo;
++      validos |= bit;
++      return true;
++    }
++  } enlaces_geometria_;
++  uint64_t enlaces_geometria_omitidos_ = 0;
+   // The deferred sky: its whole state as the draw left it in g_, and what g_ does not hold.
+   struct CieloDk {
+     Grabado estado;
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 6b027ae2..2f7f81ae 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -3602,8 +3602,8 @@ void RenderDk::InformePeriodico() {
+                "{} pares con origen modificado, {} en el mismo trabajo y epoch",
+                resolves_parciales_, pixeles_parciales_, pixeles_resolve_ahorrados_,
+                parejas_resolve_escritas_, parejas_resolve_locales_);
+-  X360_INFORME("[deko3d] acumulado: focos {} mallas probadas, {} descartadas; {} resolves completos reusados",
+-               foco_probados_, foco_descartados_, resolves_reusados_);
++  X360_INFORME("[deko3d] acumulado: focos {} mallas probadas, {} descartadas; {} resolves completos reusados; {} enlaces de geometria omitidos",
++               foco_probados_, foco_descartados_, resolves_reusados_, enlaces_geometria_omitidos_);
+   X360_INFORME(
+       "[deko3d] por fotograma: {:.1f} rectangulos compactos, {:.2f} recortes HDR fusionados, {:.1f} dibujos Z temprana con estencil de lectura",
+       double(rectangulos_compactos_ - informe_rectangulos_compactos_) / fotogramas,
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 5090cd87..853113f5 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -2176,6 +2176,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+     { if (diag) REXLOG_INFO("[diag-ps] {:016X} sale: encuadre vacio", p.ps->huella_contenedor); return true; }  // empty viewport or scissor
+   }
++  DkGpuAddr posicion_foco = 0;
++  uint32_t enlace_foco = UINT32_MAX;
++  const uint64_t trabajo_foco = trabajo_;
+   if (p.vs->sombra_rigida && !sin_recorte && tipo == 4 && viewport[2] >= 64 && std::abs(viewport[3]) >= 64 &&
+       (entrada->remapeos[0] & 0x1FFu) == 0x1FFu && entrada->a_entero.empty() && geometria_.activo() &&
+       REXCVAR_GET(x360_descartar_fuera_foco)) {
+@@ -2202,6 +2205,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+               return true;
+             }
+           }
++          // This immutable position stream is also the draw's vertex input. Pin it before another
++          // stream can reuse the store entry, just like an index block bound later in the draw.
++          geometria_.Usar(bloque.entrada, trabajo_);
++          enlace_foco = a.bufferId;
++          posicion_foco = bloque.gpu;
+         }
+       }
+     }
+@@ -2470,6 +2478,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+   }
+   if (vs != g_.vs || fs != g_.ps || gs != g_.gs) {
++    enlaces_geometria_.manuales_validos = 0;
++    enlaces_geometria_.descriptores = DK_GPU_ADDR_INVALID;
+     const DkShader* shaders[] = {vs, fs, gs};
+     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, gs ? 3 : 2);
+     g_.gs = gs;
+@@ -2671,6 +2681,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+   }
+   if (!g_.valido || entrada != g_.entrada) {
++    enlaces_geometria_.Olvidar();
+     dkCmdBufBindVtxAttribState(cmd, entrada->atributos.data(), entrada->n_atributos);
+     dkCmdBufBindVtxBufferState(cmd, entrada->estado_bufers.data(), uint32_t(entrada->enlaces.size()));
+     g_.entrada = entrada;
+@@ -2692,6 +2703,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   std::array<DkBufExtents, 16> bufers{};
+   for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
+     const Origen& origen = origenes[b];
++    if (b == enlace_foco && trabajo_foco == trabajo_) {
++      bufers[b] = {posicion_foco, origen.bytes};
++      continue;
++    }
+     // A stream with float words for an integer input (EntradaVerticesDk::a_entero): its own converted copy.
+     bool a_entero = false;
+     for (const EntradaVerticesDk::AEntero& c : entrada->a_entero) a_entero |= c.enlace == b;
+@@ -2805,7 +2820,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // overwrites them and the GPU reads that command's header as data (the console's GPU method error of 2026-10-09,
+   // HowToDeko3d.md, section 6, item 17). With one buffer, the 5 reserved words leave room for the sixth.
+   for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
+-    dkCmdBufBindVtxBuffers(cmd, uint32_t(b), &bufers[b], 1);
++    if (EnlacesGeometria::Actualizar(enlaces_geometria_.vertices[b], enlaces_geometria_.vertices_validos,
++                                    uint32_t(b), bufers[b])) {
++      dkCmdBufBindVtxBuffers(cmd, uint32_t(b), &bufers[b], 1);
++    } else {
++      ++enlaces_geometria_omitidos_;
++    }
+   }
+   // The fetches the shader does itself (EntradaVerticesDk::manuales): each buffer whole, as a storage buffer (its
+   // words in host order, as the vertex buffers), and the descriptors in uniform buffer 3 of the vertex stage.
+@@ -2845,7 +2865,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         // Every persistent hit is stamped with this work. None of its blocks can be evicted within this frame.
+         if (reusar) dedupe_.Anotar(clave_anillo, bytes, uint32_t(orden), gpu);
+       }
+-      dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), gpu, bytes);
++      if (EnlacesGeometria::Actualizar(enlaces_geometria_.manuales[b], enlaces_geometria_.manuales_validos,
++                                      uint32_t(b), {gpu, bytes})) {
++        dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), gpu, bytes);
++      } else {
++        ++enlaces_geometria_omitidos_;
++      }
+       manuales_bytes += bytes;
+       if ((++manuales_binds & 0x3FFF) == 0) {
+         const auto& m = geometria_.manuales();
+@@ -2864,7 +2889,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       descriptores.gpu = subida.gpu;
+       descriptores.trabajo = trabajo_;
+     }
+-    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 3, descriptores.gpu, sizeof(descriptores.palabras));
++    if (enlaces_geometria_.descriptores != descriptores.gpu) {
++      dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 3, descriptores.gpu, sizeof(descriptores.palabras));
++      enlaces_geometria_.descriptores = descriptores.gpu;
++    } else {
++      ++enlaces_geometria_omitidos_;
++    }
+   }
+   cortar_etapa(3);
+   DkGpuAddr dir_indices = 0;
+@@ -2887,7 +2917,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+       dir_indices = s.gpu;
+     }
+-    dkCmdBufBindIdxBuffer(cmd, indices_de_16 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32, dir_indices);
++    const auto formato = indices_de_16 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32;
++    if (enlaces_geometria_.indices != dir_indices || enlaces_geometria_.formato != formato) {
++      dkCmdBufBindIdxBuffer(cmd, formato, dir_indices);
++      enlaces_geometria_.indices = dir_indices;
++      enlaces_geometria_.formato = formato;
++    } else {
++      ++enlaces_geometria_omitidos_;
++    }
+   }
+   cortar_etapa(4);
+   const bool por_diferencias = REXCVAR_GET(nfsmw_dk_constantes_por_diferencias);  // read each time: the game can switch it (ds2 safe mode)

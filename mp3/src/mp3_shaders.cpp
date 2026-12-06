@@ -10,6 +10,8 @@
 #include "mp3_shader_library.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -85,6 +87,13 @@ constexpr VarianteInicial kClub[] = {
     {0xfe226603f40e2533ULL, 0, 0}, {0x9e98e7d96e86e131ULL, 0x50202, 1}, {0x92e028bace203517ULL, 0, 0xBF},
     {0xfe8dfbc8ed7eaff0ULL, 0, 0xBF}, {0x66f333d65d6cdcadULL, 0, 0xBF}, {0x1519eccc629dbf63ULL, 0, 0x1B},
     {0x7689c4cf73661630ULL, 0, 0xBF}, {0xd442e527b2e6246cULL, 0, 0x1F},
+    // Additional resident variants observed in the opening club shots of run 112.
+    {0x0b7869a53b9dd9d6ULL, 0x200, 0x0}, {0x0bc062775e416980ULL, 0x0, 0x0},
+    {0x336005b731d4fa78ULL, 0x0, 0x0}, {0x36918ddcacbdd647ULL, 0x200, 0x0},
+    {0x36b24b0e66b700b8ULL, 0x200, 0x0}, {0x4019ce586d75a987ULL, 0x50202, 0x1},
+    {0x7609817572cbc302ULL, 0x0, 0x0}, {0xb4d77fd18a058b1aULL, 0x0, 0x0},
+    {0xb590bd1888526918ULL, 0x0, 0x0}, {0xd3e113a4f41f1353ULL, 0x200, 0x0},
+    {0xee58f68d5958359fULL, 0x0, 0x0},
 };
 
 using rex::x360::ElementoVertice;
@@ -358,10 +367,36 @@ struct Biblioteca::Datos {
   // (Max's jacket VS on the cloth) and only the fetch words change; recognised by three words it kept the other
   // layout: the black spikes on Max came back.
   struct Validada {
-    const EntradaShader* entrada;
+    const EntradaShader* entrada = nullptr;
     std::vector<uint32_t> codigo;
+
+    bool Coincide(bool vertices, std::span<const uint32_t> carga) const {
+      if (!entrada || entrada->vertices != vertices || codigo.size() != carga.size()) return false;
+      if (carga.size() < 32) return std::memcmp(codigo.data(), carga.data(), carga.size_bytes()) == 0;
+      if (codigo.front() != carga.front() || codigo.back() != carga.back()) return false;
+      // Equality needs no byte ordering. Reduce every word in SIMD-sized
+      // batches without locating the first differing byte of each cache line.
+      uint32_t distintas = 0;
+      for (size_t i = 0; i < carga.size(); ++i) distintas |= codigo[i] ^ carga[i];
+      return distintas == 0;
+    }
   };
   std::unordered_map<uint32_t, Validada> validadas;
+  // Only the ring writes or reads a slot's snapshot. A create hook publishes
+  // an invalidation under mutex before returning, without touching its bytes.
+  struct Reciente {
+    std::atomic<uint64_t> revision{0};
+    uint64_t capturada = 0;
+    uint32_t direccion = 0;
+    unsigned fallos = 0;
+    Validada copia;
+  };
+  static constexpr size_t kPalabrasRecientes = 2048;
+  std::array<Reciente, 128> recientes;
+  Reciente& RecienteDe(uint32_t direccion) {
+    return recientes[((direccion >> 4) ^ (direccion >> 11) ^ (direccion >> 18)) & (recientes.size() - 1)];
+  }
+  std::atomic<uint64_t> aciertos_recientes{0};  // one writer (ring), sampled by estadisticas()
   std::unordered_map<uint64_t, const EntradaShader*> aprendidas;     // Huella(patched microcode)
   std::unordered_map<uint64_t, const EntradaShader*> por_microcodigo;  // step 3 results, nullptr included
   std::vector<uint32_t> temporal;
@@ -501,10 +536,12 @@ void Biblioteca::Completar(const EntradaShader* entrada) const {
   Datos& d = *datos_;
   if (!entrada || !d.por_demanda) return;
   const size_t i = size_t(entrada - d.entradas.data());
-  if (i >= d.entradas.size() || d.completa[i]) return;
-  static std::mutex mutex;  // Identificar holds Datos::mutex, PorContenedor does not
+  if (i >= d.entradas.size()) return;
+  std::atomic_ref<uint8_t> completa(d.completa[i]);
+  if (completa.load(std::memory_order_acquire)) return;
+  static std::mutex mutex;  // the ring and create hooks can request the same entry
   std::lock_guard<std::mutex> lock(mutex);
-  if (d.completa[i]) return;
+  if (completa.load(std::memory_order_relaxed)) return;
   const auto inicio = std::chrono::steady_clock::now();
   EntradaShader& e = d.entradas[i];
   d.spirv_leido[i] = d.biblioteca.LeerSpirv(e.numero);
@@ -521,7 +558,7 @@ void Biblioteca::Completar(const EntradaShader* entrada) const {
     REXLOG_INFO("[shaders] {} shaders read from the card so far ({:.2f} ms each on average)", d.leidas,
                 double(d.leidas_ns) / 1e6 / double(d.leidas));
   }
-  d.completa[i] = 1;
+  completa.store(1, std::memory_order_release);
 }
 
 const EntradaShader* Biblioteca::PixelLigero(const EntradaShader* pixel) const {
@@ -594,8 +631,10 @@ void Biblioteca::RegistrarObjeto(rex::memory::Memory* memoria, uint32_t objeto, 
       igual = a == b;
     }
     if (!igual) continue;
-    d.por_direccion[memoria->GetPhysicalAddress(v) & 0x1FFFFFFF] = entrada;
-    d.validadas.erase(memoria->GetPhysicalAddress(v) & 0x1FFFFFFF);  // a new shader there: check it again
+    const uint32_t direccion = memoria->GetPhysicalAddress(v) & 0x1FFFFFFF;
+    d.por_direccion[direccion] = entrada;
+    d.validadas.erase(direccion);
+    d.RecienteDe(direccion).revision.fetch_add(1, std::memory_order_release);
     return;
   }
   ++d.estadisticas.objetos_sin_direccion;
@@ -667,17 +706,37 @@ const EntradaShader* Biblioteca::IdentificarEntrada(bool vertices, uint32_t fisi
                                                     std::span<const uint32_t> microcodigo) {
   Datos& d = *datos_;
   if (!d.cargada) return nullptr;
+  const uint32_t direccion = fisica & 0x1FFFFFFF;
+  const bool con_direccion = fisica && !microcodigo.empty();
+  Datos::Reciente& reciente = d.RecienteDe(direccion);
+  if (con_direccion && reciente.direccion == direccion && reciente.copia.entrada &&
+      reciente.capturada == reciente.revision.load(std::memory_order_acquire) &&
+      reciente.copia.Coincide(vertices, microcodigo)) {
+    reciente.fallos = 0;
+    d.aciertos_recientes.store(d.aciertos_recientes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    return reciente.copia.entrada;
+  }
   std::lock_guard<std::mutex> lock(d.mutex);
   ++d.estadisticas.cargas;
-  const size_t n = microcodigo.size();
-  if (fisica && n) {
-    if (auto it = d.validadas.find(fisica & 0x1FFFFFFF); it != d.validadas.end()) {
-      const Datos::Validada& v = it->second;
-      if (v.codigo.size() == n && std::memcmp(v.codigo.data(), microcodigo.data(), n * sizeof(uint32_t)) == 0) {
-        ++d.estadisticas.por_direccion;
-        return v.entrada;
+  if (con_direccion) {
+    if (auto it = d.validadas.find(direccion); it != d.validadas.end() && it->second.Coincide(vertices, microcodigo)) {
+      // Promote only a recurrent validated address. The map retains its own
+      // copy and can be erased or rehashed while the ring compares this one.
+      // Two active addresses can land in one slot. Keep the resident while
+      // it is still used, instead of copying both programs every other draw.
+      if (microcodigo.size() <= Datos::kPalabrasRecientes &&
+          (!reciente.copia.entrada || reciente.direccion == direccion || ++reciente.fallos >= 4)) {
+        reciente.copia = it->second;
+        reciente.direccion = direccion;
+        reciente.fallos = 0;
+        reciente.capturada = reciente.revision.load(std::memory_order_relaxed);
       }
+      ++d.estadisticas.por_direccion;
+      return it->second.entrada;
     }
+    // A re-patch at this address may replace validadas below. If its old
+    // words return later, follow the current address and learned mappings.
+    if (reciente.direccion == direccion) reciente.copia.entrada = nullptr;
   }
   const uint64_t huella = Huella(vertices, microcodigo);
   // 0. The container that holds this very microcode, D3D's patches included: the ones folded from shaders_unknown
@@ -938,7 +997,12 @@ const EntradaShader* Biblioteca::IdentificarEntrada(bool vertices, uint32_t fisi
 
 Estadisticas Biblioteca::estadisticas() const {
   std::lock_guard<std::mutex> lock(datos_->mutex);
-  return datos_->estadisticas;
+  Estadisticas s = datos_->estadisticas;
+  const uint64_t recientes = datos_->aciertos_recientes.load(std::memory_order_relaxed);
+  s.cargas += recientes;
+  s.por_direccion += recientes;
+  REXLOG_INFO("[shaders] validated address loads without map lock: {}", recientes);
+  return s;
 }
 
 Biblioteca& Global() {

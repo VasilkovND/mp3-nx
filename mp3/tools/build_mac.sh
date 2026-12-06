@@ -40,21 +40,15 @@ fi
 
 # Fixes to the SDK that the game needs and that are not upstream yet (mp3/sdk-patches/), in order. Several touch the
 # same files, so a patch already applied cannot always be recognised by reverse-applying it alone once a later one is
-# on top: what was applied is recorded in mp3/out/sdk-patches.applied (name and hash). A patch not recorded is
+# on top: record the name and hash of each completed patch. A patch not recorded is
 # applied, or recorded if it is already there (reverse-applies).
-APPLIED="$ROOT/mp3/out/sdk-patches.applied"
-mkdir -p "$ROOT/mp3/out"
+# Keep the patch record with this checkout and SDK revision. A fresh submodule
+# must replay the patches even if the build output of an older SDK still exists.
+sdk_revision=$(git -C sdk rev-parse HEAD)
+APPLIED=$(git -C sdk rev-parse --absolute-git-dir)/mp3-patches-$sdk_revision.applied
 touch "$APPLIED"
-# The pinned SDK includes the historical patches through 0348. Later edits to
-# the same lines make the old patches fail both forward and reverse checks.
-sdk_has_0348=false
-if git -C sdk merge-base --is-ancestor 937d63a29356d90cd960b2a274eec4af64d5b6ab HEAD 2>/dev/null; then
-  sdk_has_0348=true
-fi
 for p in "$ROOT"/mp3/sdk-patches/*.patch; do
   [ -f "$p" ] || continue
-  patch_name=${p##*/}
-  if [[ $sdk_has_0348 == true && ${patch_name:0:4} < 0349 ]]; then continue; fi
   entry="$(basename "$p") $(shasum -a 256 "$p" | cut -d' ' -f1)"
   grep -qxF "$entry" "$APPLIED" && continue
   if git -C sdk apply --check "$p" 2>/dev/null; then

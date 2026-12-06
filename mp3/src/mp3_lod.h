@@ -18,8 +18,20 @@ class PedLodBudget {
     if (ms <= 0 || ms > 150 || draws < 300) {
       elapsed_ = 0;
       indices_ = 0;
-      frames_ = recovery_ = 0;
+      frames_ = recovery_ = severe_frames_ = 0;
       return Scale();
+    }
+    // A cut into the dance floor can add several million character indices at once.
+    // Wait for a second real scene frame, but do not spend a full window at the old distance.
+    if (crowd_lod && ms >= 45 && material_indices >= 1000000) {
+      if (severe_frames_ < 2 && ++severe_frames_ == 2) {
+        level_ = 5;
+        recovery_ = frames_ = 0;
+        elapsed_ = 0;
+        indices_ = 0;
+      }
+    } else {
+      severe_frames_ = 0;
     }
     elapsed_ += ms;
     indices_ += material_indices;
@@ -55,7 +67,7 @@ class PedLodBudget {
   }
   uint64_t indices_ = 0;
   double elapsed_ = 0;
-  int level_ = 0, frames_ = 0, recovery_ = 0;
+  int level_ = 0, frames_ = 0, recovery_ = 0, severe_frames_ = 0;
 };
 
 }  // namespace mp3

@@ -1,0 +1,188 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 30f97161..24c816fc 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -942,6 +942,16 @@ class RenderDk final : public DestinosNativos {
+ 
+   // Shaders
+   std::unordered_map<const EntradaShader*, InfoShader> info_shaders_;
++  // Node addresses in info_shaders_ and compiled shader objects survive map growth.
++  struct InfoReciente {
++    const EntradaShader* entrada = nullptr;
++    InfoShader* info = nullptr;
++  } info_reciente_[2]{};
++  struct ProgramaReciente {
++    const EntradaShader* entrada = nullptr;
++    uint32_t mascara = 0, espec = 0, variante = 0;
++    const DkShader* shader = nullptr;
++  } programa_reciente_[3]{};  // VS, PS and the early-depth PS checked after the ordinary PS
+   struct ClaveCargado {
+     const EntradaShader* entrada;
+     uint32_t especializacion;
+@@ -999,6 +1009,7 @@ class RenderDk final : public DestinosNativos {
+     const DkShader* ps = nullptr;
+     DkRasterizerState raster{};
+     DkColorState color{};
++    std::array<uint32_t, 5> controles_mezcla{};  // effective write mask and the four guest blend registers
+     DkColorWriteState mascaras{};
+     DkDepthStencilState profundidad{};
+     std::array<DkBlendState, 4> mezclas{};
+@@ -1139,6 +1150,8 @@ class RenderDk final : public DestinosNativos {
+   // The previous draw's textures (Dibujar reuses them when the pixel shader and its samplers' fetch words match).
+   struct TexturasPrevias {
+     const EntradaShader* ps = nullptr;
++    const uint32_t* registros = nullptr;
++    uint64_t generacion_fetch = 0;
+     uint64_t trabajo = UINT64_MAX, generacion = 0, valido_hasta = 0;
+     bool toca_coches = false;
+     uint32_t dir_coches = 0;
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index a532223f..11e1b67c 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1107,8 +1107,13 @@ void RenderDk::CerrarFotogramaDeLaGuardiaDelCielo() {
+ // ---- Shaders
+ 
+ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
++  InfoReciente& reciente = info_reciente_[entrada.vertices];
++  if (reciente.entrada == &entrada) return *reciente.info;
+   InfoShader& info = info_shaders_[&entrada];
+-  if (info.huella && (entrada.vertices || info.interpoladores_listos)) return info;
++  if (info.huella && (entrada.vertices || info.interpoladores_listos)) {
++    reciente = {&entrada, &info};
++    return info;
++  }
+   const uint64_t inicio = RelojDetallePerfil();
+   if (!info.huella) {
+     const auto& espirv = entrada.spirv;
+@@ -1121,6 +1126,7 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
+     info.interpoladores_listos = true;
+   }
+   if (inicio) perfil_detalle_[kInfoPerfil] += RelojDetallePerfil() - inicio;
++  if (info.huella) reciente = {&entrada, &info};
+   return info;
+ }
+ 
+@@ -1132,6 +1138,10 @@ bool RenderDk::PrecargarShader(const EntradaShader& entrada, uint32_t especializ
+ 
+ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especializacion, uint32_t salidas,
+                                    uint32_t variante_ps) {
++  const uint32_t variante = entrada.vertices ? salidas : variante_ps;
++  ProgramaReciente& reciente = programa_reciente_[entrada.vertices ? 0 : (variante_ps & kVarianteZTemprana) ? 2 : 1];
++  if (reciente.entrada == &entrada && reciente.variante == variante &&
++      reciente.espec == (especializacion & reciente.mascara)) return reciente.shader;
+   InfoShader& info = InfoDe(entrada);
+   // The SPIR-V: the library's, or the bright pass replaced by a glow variant (same inputs and constants, so the
+   // library shader's mask applies).
+@@ -1143,9 +1153,9 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+     }
+   }
+   const uint32_t espec = especializacion & info.mascara;
+-  const uint32_t variante = entrada.vertices ? salidas : variante_ps;
+   const ClaveCargado clave{&entrada, espec, variante};
+   if (const auto it = cargados_.find(clave); it != cargados_.end()) {
++    if (it->second) reciente = {&entrada, info.mascara, espec, variante, it->second.get()};
+     return it->second.get();
+   }
+   const deko::CacheDksh::Clave clave_cache{info.huella, espec, variante};
+@@ -1198,6 +1208,8 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+       datos_shaders_[puntero] = datos;
+     }
+     cargados_.emplace(clave, std::move(shader));
++    // A temporary all-outputs VS or a base PS used while its variant compiles never acquires the requested key.
++    if (puntero) reciente = {&entrada, info.mascara, espec, variante, puntero};
+     if (inicio) perfil_detalle_[kCreacionPerfil] += RelojDetallePerfil() - inicio;
+     return puntero;
+   };
+@@ -1762,7 +1774,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   const uint32_t dir_coches = ps ? DireccionSombraCoches() : 0;
+   bool sombra_minimo_dibujo = false;
+   uint32_t compartidas[kPalabrasCompartidas] = {};
+-  std::array<DkResHandle, 32> texturas{};
++  auto& texturas = texturas_previas_.texturas;
+   uint32_t n_texturas = 0;
+   uint32_t tex0_ancho = 0, tex0_alto = 0, tex0_formato = 0, tex0_sampler = 0;  // for the GPU profile
+   // The previous draw's answer, when this one has the same pixel shader and the same fetch words for its samplers
+@@ -1773,16 +1785,19 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       texturas_previas_.generacion == generacion_texturas_ && fotograma_ <= texturas_previas_.valido_hasta &&
+       !texturas_previas_.toca_coches && texturas_previas_.dir_coches == dir_coches) {
+     bool iguales = true;
+-    for (const SamplerShader& sampler : ps->samplers) {
+-      if (sampler.registro < 16 &&
+-          std::memcmp(texturas_previas_.fetch.data() + sampler.registro * 6, r + kRegFetch + uint32_t(sampler.registro) * 6,
+-                      sizeof(uint32_t) * 6) != 0) {
+-        iguales = false;
+-        break;
++    if (!p.generacion_fetch || texturas_previas_.registros != r || texturas_previas_.generacion_fetch != p.generacion_fetch) {
++      for (const SamplerShader& sampler : ps->samplers) {
++        if (sampler.registro < 16 &&
++            std::memcmp(texturas_previas_.fetch.data() + sampler.registro * 6, r + kRegFetch + uint32_t(sampler.registro) * 6,
++                        sizeof(uint32_t) * 6) != 0) {
++          iguales = false;
++          break;
++        }
+       }
+     }
+     if (iguales) {
+-      texturas = texturas_previas_.texturas;
++      texturas_previas_.registros = r;
++      texturas_previas_.generacion_fetch = p.generacion_fetch;
+       n_texturas = texturas_previas_.n_texturas;
+       std::memcpy(compartidas + kPalabraInvTamano, texturas_previas_.inversos.data(), sizeof(texturas_previas_.inversos));
+       tex0_ancho = texturas_previas_.tex0[0];
+@@ -1796,11 +1811,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   uint64_t valido_minimo = UINT64_MAX;
+   bool toca_coches = false;
+   if (ps && !texturas_reusadas) {
++    texturas.fill(0);  // preserve the empty handles in gaps in a new binding
+     for (const SamplerShader& sampler : ps->samplers) {
+       if (sampler.registro >= 16) {
+         continue;
+       }
+       const uint32_t* fetch = r + kRegFetch + uint32_t(sampler.registro) * 6;
++      std::memcpy(texturas_previas_.fetch.data() + sampler.registro * 6, fetch, 6 * sizeof(uint32_t));
+       // 0312, x360_traza_fetch_escalado: which pixel shader and slot reads which texture with which scale, before the
+       // fetch cache hides it. The scene and the bloom chain mix exp_adjust -11 and -13 reads of one resolved address;
+       // the draw that reads it four times brighter than the game meant is what whitens lit textures, and only the
+@@ -1952,8 +1969,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     texturas_previas_.valido_hasta = valido_minimo;
+     texturas_previas_.toca_coches = toca_coches || sombra_minimo_dibujo;
+     texturas_previas_.dir_coches = dir_coches;
+-    std::memcpy(texturas_previas_.fetch.data(), r + kRegFetch, sizeof(uint32_t) * 96);
+-    texturas_previas_.texturas = texturas;
++    texturas_previas_.registros = r;
++    texturas_previas_.generacion_fetch = p.generacion_fetch;
+     texturas_previas_.n_texturas = n_texturas;
+     std::memcpy(texturas_previas_.inversos.data(), compartidas + kPalabraInvTamano, sizeof(texturas_previas_.inversos));
+     texturas_previas_.tex0 = {tex0_ancho, tex0_alto, tex0_formato, tex0_sampler};
+@@ -2472,8 +2489,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   }
+   // For the GPU profile's repeat test: a draw that blends nothing and writes no depth or stencil gives the same
+   // image if it is drawn twice.
+-  bool repetible = true;
+-  {
++  // mascaras already excludes unbound targets and disabled outputs. An active target with zero
++  // remaining channels also has blending disabled, so these five words determine every color command.
++  const std::array<uint32_t, 5> controles_mezcla = {
++      mascaras, r[kMezcla[0]], r[kMezcla[1]], r[kMezcla[2]], r[kMezcla[3]]};
++  if (!g_.valido || g_.controles_mezcla != controles_mezcla) {
++    g_.controles_mezcla = controles_mezcla;
+     DkColorState cs = Ceros<DkColorState>();
+     dkColorStateDefaults(&cs);
+     DkColorWriteState cw = Ceros<DkColorWriteState>();
+@@ -2504,7 +2525,6 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         b.dstAlphaBlendFactor = FactorDe(destino_a);
+       }
+     }
+-    repetible = cs.blendEnableMask == 0;
+     if (!g_.valido || !Iguales(cs, g_.color)) {
+       dkCmdBufBindColorState(cmd, &cs);
+       g_.color = cs;
+@@ -2522,6 +2542,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+     }
+   }
++  bool repetible = g_.color.blendEnableMask == 0;
+   {
+     DkDepthStencilState ds = Ceros<DkDepthStencilState>();
+     ds.depthCompareOp = DkCompareOp_Always;

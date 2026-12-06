@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the Switch HDR and EDRAM copy specializations using the repository GLSL."""
+"""Verify Switch resolve shaders using the repository GLSL."""
 import argparse
 from pathlib import Path
 import random
@@ -69,6 +69,17 @@ def verify_tiles():
             assert actual == expected
 
 
+def verify_aligned_depth():
+    # Compare the new per-axis scale and signed row offset with integer sample coordinates.
+    grids = [(1, 1), (1, 2), (2, 2)]
+    for dx, dy in grids:
+        for sx, sy in grids:
+            for delta in (-64, -16, 0, 16, 64):
+                for pixel in range(129):
+                    assert pixel * (2 * dx // sx) >> 1 == pixel * dx // sx
+                    assert (pixel * (2 * dy // sy) >> 1) + delta // sy == (pixel * dy + delta) // sy
+
+
 def verify_hdr(generic, specialized):
     offsets = [(0, 0)] + [(int(x), int(y)) for x, y in re.findall(
         r'texelFetchOffset\(origen, p, 0, ivec2\((\d+), (\d+)\)\)', specialized)]
@@ -110,10 +121,16 @@ if __name__ == "__main__":
     edram = shader("edram.cpp", "kFsRgba8ARg16_1x")
     verify_byte_pairs()
     verify_tiles()
+    verify_aligned_depth()
     verify_hdr(generic, hdr)
     compile_shaders(args.uam, {
+        "R8 color copy": "#version 460\n#define SOLO_ROJO\n#define FACTOR 1.0\n"
+                         + shader("destinos.cpp", "kFsCopiaDirecta"),
         "HDR reference": generic, "HDR 2x2": hdr,
         "EDRAM reference": shared + "#define UNA_MUESTRA\n#define RGBA8_A_RG16\n"
                            + shader("edram.cpp", "kFsEdramColor"),
-        "EDRAM RGBA8 to RG16": shared + edram})
+        "EDRAM RGBA8 to RG16": shared + edram,
+        "EDRAM aligned depth": shared + "#define FILAS_Z\n" + shader("edram.cpp", "kFsEdramProfundidad"),
+        "EDRAM zero": shared + "#define UNA_MUESTRA\n#define REINTERPRETAR_CERO\n"
+                      + shader("edram.cpp", "kFsEdramColor")})
     print("All copy specialization checks passed.")
