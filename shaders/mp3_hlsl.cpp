@@ -68,6 +68,8 @@ int main(int argc, char** argv) try {
   }
   const std::string_view include(reinterpret_cast<const char*>(comun.data()), comun.size());
 
+  const std::string spot_include = "#define MP3_SPOT_CASTER 1\n" + std::string(include);
+
   std::error_code ec;
   if (std::filesystem::exists(salida) && !std::filesystem::is_empty(salida)) {
     std::fprintf(stderr, "la salida debe estar vacia para no mezclar resultados anteriores\n");
@@ -89,6 +91,10 @@ int main(int argc, char** argv) try {
       continue;
     }
 
+    const std::string_view contents(reinterpret_cast<const char*>(datos.data()), datos.size());
+    const bool spot_vs = contents.find(R"(\spotGenColor\VS_ShadowmapGen.updb)") != contents.npos ||
+                         contents.find(R"(\spotGenColor\VS_ShadowmapGenSkin.updb)") != contents.npos;
+    const auto header = spot_vs ? std::string_view(spot_include) : include;
     uint32_t flags_be = 0;
     std::memcpy(&flags_be, datos.data(), 4);
     if (!FirmaValida(flags_be)) {
@@ -110,7 +116,7 @@ int main(int argc, char** argv) try {
       if (tabla_be == 0) {
         ShaderRecompiler prepaso;
         prepaso.saltosLineales = saltos_lineales;
-        prepaso.recompile(datos.data(), include);
+        prepaso.recompile(datos.data(), header);
         const bool vertices = (__builtin_bswap32(flags_be) & 1) != 0;
         for (const auto& [nombre, dimensiones] : prepaso.dimensionesBuscadas) {
           unsigned indice = 0;
@@ -119,7 +125,7 @@ int main(int argc, char** argv) try {
           recompilador.samplersSinTabla[registro] |= dimensiones;
         }
       }
-      recompilador.recompile(datos.data(), include);
+      recompilador.recompile(datos.data(), header);
     } catch (const std::exception& error) {
       std::printf("  %s: traduccion rechazada: %s\n", e.path().filename().string().c_str(), error.what());
       ++saltados;

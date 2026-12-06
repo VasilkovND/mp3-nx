@@ -46,6 +46,10 @@ echo "== HLSL"
 rm -rf "$salida/hlsl" "$salida/spirv" "$salida/err"
 "$bin/mp3_hlsl" "$entrada" "$salida/hlsl" "$shaders/XenosRecomp/shader_common.h" --saltos-lineales > "$salida/mp3_hlsl.log"
 tail -1 "$salida/mp3_hlsl.log"
+python3 "$shaders/shadow_kernel.py" "$salida/hlsl" > "$salida/shadow_kernels.log"
+
+python3 "$shaders/postfx_light.py" "$salida/hlsl" > "$salida/postfx_light.log"
+python3 -B "$shaders/material_light.py" "$salida/hlsl" > "$salida/material_light.log"
 
 echo "== SPIR-V"
 mkdir -p "$salida/spirv" "$salida/err"

@@ -39,6 +39,8 @@
  * The edge blur when accelerating and with NOS is lost. The image is sharper.
  */
 #define SPEC_CONSTANT_SIN_DESENFOQUE    (1 << 19)
+#define SPEC_CONSTANT_ENTRADA_DIRECTA   (1 << 20)
+#define SPEC_CONSTANT_POST_LIGERO       (1 << 21)
 /*
  * The world shadow map as the minimum of two textures (inherited from the NFS Most Wanted renderer).
  *
@@ -107,7 +109,11 @@ struct NfsmwBloqueCompartidas { float4 v[31]; };
 #define g_AlphaFunction            DS_COMPARTIDA_UINT(276)
 #define g_NdcScale                 float2(DS_COMPARTIDA_FLOAT(280), DS_COMPARTIDA_FLOAT(284))
 #define g_NdcOffset                float2(DS_COMPARTIDA_FLOAT(288), DS_COMPARTIDA_FLOAT(292))
+#ifdef MP3_SPOT_CASTER
+#define g_InputRemap(LOC) ((g_SpecConstants() & SPEC_CONSTANT_ENTRADA_DIRECTA) ? 0xFFFu : DS_COMPARTIDA_UINT(296 + (LOC) * 4))
+#else
 #define g_InputRemap(LOC)          DS_COMPARTIDA_UINT(296 + (LOC) * 4)
+#endif
 // The first vertex index of the draw (the renderer's vmin): SV_VertexID counts from it. Vertex shaders that read the
 // Xenos vertex index (r0.x) add it back. Byte 488, after the 1/size pairs.
 #define g_IndiceBase               DS_COMPARTIDA_UINT(488)
@@ -164,9 +170,14 @@ float4 getGradients(float2 texCoord)
 
 // A 1D fetch from a sampler the constant table declares 2D (Max Payne 3's materialIdSampler): the Xenos reads the
 // texture's first row.
-float4 tfetch1D(Texture2D<float4> texture, SamplerState samplerState, float texCoord)
+float4 tfetch1D(Texture2D<float4> texture, SamplerState samplerState, float texCoord, float invHeight)
 {
-    return texture.Sample(samplerState, float2(texCoord, 0.5 / getTexture2DDimensions(texture).y));
+    float firstRow;
+    [branch] if (g_SpecConstants() & SPEC_CONSTANT_INV_TAMANO_TEX)
+        firstRow = 0.5 * invHeight;
+    else
+        firstRow = 0.5 / getTexture2DDimensions(texture).y;
+    return texture.Sample(samplerState, float2(texCoord, firstRow));
 }
 
 float w0(float a)

@@ -1,13 +1,11 @@
-// mp3-nx - the port's options menu: ZL + ZR + Minus opens it over the game (the presenter paints it, SDK patch 0088:
-// no ImGui, which would move presentation to the UI thread), and while it is open the game sees the controller idle.
-// Left / Right change the frame's resolution (mp3_resolution.h: 720p for overclocked consoles, 540p for stock clocks),
-// A saves it in mp3_resolucion.txt beside the NRO, B closes. The game sizes its frame once at start, so the choice
-// applies at the next start. As in ds3-nx.
+// ZL + ZR + Minus opens the port's graphics overlay. While open it consumes gamepad input.
+// Graphics options apply live except resolution, which the game reads at startup.
 
 #include "mp3_menu.h"
 
+#include <algorithm>
 #include <array>
-#include <cmath>
+#include <atomic>
 #include <cstdio>
 #include <mutex>
 #include <string>
@@ -22,6 +20,14 @@
 
 #include "mp3_resolution.h"
 
+REXCVAR_DECLARE(bool, mp3_shaders_ligeros);
+REXCVAR_DECLARE(double, mp3_lod_peds);
+REXCVAR_DECLARE(bool, mp3_sin_particulas);
+REXCVAR_DECLARE(bool, mp3_sin_tela);
+REXCVAR_DECLARE(bool, mp3_sin_caras);
+REXCVAR_DECLARE(bool, nfsmw_nativo_pcf_barato);
+REXCVAR_DEFINE_BOOL(mp3_lod_multitud, true, "MP3",
+                    "Permite LOD de personajes mas temprano bajo carga sostenida de geometria de multitud");
 REXCVAR_DECLARE(double, mp3_exposicion);  // defined in mp3_gpu.cpp: the tonemap's Exposures scale
 
 #if defined(__SWITCH__)
@@ -43,30 +49,100 @@ constexpr uint64_t kCerrar = HidNpadButton_B;
 constexpr uint64_t kCombinacion = 0, kIzquierda = 0, kDerecha = 0, kArriba = 0, kAbajo = 0, kAceptar = 0, kCerrar = 0;
 #endif
 
+enum class Fila { Resolucion, Exposicion, Shaders, Multitud, Sombras, Distancia, Particulas, Tela, Caras, Cantidad };
+constexpr int kFilasPorPagina = 5;
+constexpr int kTotalFilas = static_cast<int>(Fila::Cantidad);
+constexpr char kArchivoDistancia[] = "mp3_distancia_personajes.txt";
+constexpr char kArchivoExposicion[] = "mp3_exposicion.txt";
+
+struct Opcion {
+  const char* archivo;
+  std::atomic<int> valor;  // -1 follows the game's configured value until the user chooses
+  bool Actual(bool predeterminada = true) const {
+    const int v = valor.load(std::memory_order_relaxed);
+    return v < 0 ? predeterminada : v != 0;
+  }
+};
+
+Opcion shaders{"mp3_shaders_ligeros.txt", 1}, multitud{"mp3_lod_multitud.txt", 1};
+Opcion particulas{"mp3_particulas.txt", -1}, tela{"mp3_tela.txt", -1}, caras{"mp3_caras.txt", -1};
+Opcion sombras{"mp3_filtro_sombras.txt", -1};
+std::atomic<bool> sombras_configuradas{true};
+std::atomic<double> distancia{0.0};
+std::atomic<double> exposicion_elegida{0.0};
+
 struct Estado {
   std::mutex candado;
   bool abierto = false;
-  uint32_t resolucion = 720;        // the value shown (720 or 540)
-  double exposicion = 1.0;          // the exposure shown (x2 steps; 1/512 to 8)
-  bool fila_exposicion = false;     // the selected row: false resolution, true exposure
-  std::string aviso;                // the last line: what happened
-  std::array<uint64_t, 8> antes{};  // buttons held at each slot's previous poll
+  uint32_t resolucion = 720;
+  double exposicion = 1.0;
+  Fila fila = Fila::Resolucion;
+  std::string aviso;
+  std::array<uint64_t, 8> antes{};
 };
-// The exposure picked in the menu and saved beside the NRO (mp3_exposicion.txt), applied at start over mp3.toml's.
-double ExposicionGuardada() {
-  FILE* f = std::fopen((rex::filesystem::GetExecutableFolder() / "mp3_exposicion.txt").string().c_str(), "r");
-  if (!f) return 0.0;
-  double v = 0.0;
-  const bool leido = std::fscanf(f, "%lf", &v) == 1;
+
+double LeerNumero(const char* archivo, double minimo, double maximo, double predeterminado) {
+  const auto ruta = rex::filesystem::GetExecutableFolder() / archivo;
+  FILE* f = std::fopen(ruta.string().c_str(), "r");
+  if (!f) return predeterminado;
+  double valor = 0;
+  char extra;
+  const bool valido = std::fscanf(f, "%lf %c", &valor, &extra) == 1 && valor >= minimo && valor <= maximo;
   std::fclose(f);
-  return leido && v >= 1.0 / 512.0 && v <= 8.0 ? v : 0.0;
+  return valido ? valor : predeterminado;
 }
-bool GuardarExposicion(double v) {
-  FILE* f = std::fopen((rex::filesystem::GetExecutableFolder() / "mp3_exposicion.txt").string().c_str(), "w");
+
+bool GuardarNumero(const char* archivo, double valor) {
+  const auto ruta = rex::filesystem::GetExecutableFolder() / archivo;
+  FILE* f = std::fopen(ruta.string().c_str(), "w");
   if (!f) return false;
-  const bool escrito = std::fprintf(f, "%g\n", v) > 0;
+  const bool escrito = std::fprintf(f, "%.17g\n", valor) > 0;
   return std::fclose(f) == 0 && escrito;
 }
+
+void CargarOpcion(Opcion& opcion, int predeterminado) {
+  const auto ruta = rex::filesystem::GetExecutableFolder() / opcion.archivo;
+  FILE* f = std::fopen(ruta.string().c_str(), "r");
+  if (f) {
+    char valor, extra;
+    if (std::fscanf(f, " %c %c", &valor, &extra) == 1 && (valor == '0' || valor == '1'))
+      predeterminado = valor == '1';
+    std::fclose(f);
+  }
+  opcion.valor.store(predeterminado, std::memory_order_relaxed);
+}
+
+Opcion* Interruptor(Fila fila) {
+  switch (fila) {
+    case Fila::Shaders: return &shaders;
+    case Fila::Multitud: return &multitud;
+    case Fila::Sombras: return &sombras;
+    case Fila::Particulas: return &particulas;
+    case Fila::Tela: return &tela;
+    case Fila::Caras: return &caras;
+    default: return nullptr;
+  }
+}
+
+bool Activa(Fila fila, const Opcion& opcion) {
+  switch (fila) {
+    case Fila::Sombras: return opcion.Actual(sombras_configuradas.load(std::memory_order_relaxed));
+    case Fila::Particulas: return opcion.Actual(!REXCVAR_GET(mp3_sin_particulas));
+    case Fila::Tela: return opcion.Actual(!REXCVAR_GET(mp3_sin_tela));
+    case Fila::Caras: return opcion.Actual(!REXCVAR_GET(mp3_sin_caras));
+    default: return opcion.Actual();
+  }
+}
+
+const char* const kNombres[kTotalFilas] = {
+    "RESOLUTION", "EXPOSURE", "SHADERS", "CROWD LOD", "SHADOW FILTER", "CHARACTER LOD DISTANCE",
+    "PARTICLES", "CLOTH SIMULATION", "FACIAL ANIMATION"};
+const char* const kAyuda[kTotalFilas] = {
+    "", "CHANGES FINAL IMAGE BRIGHTNESS",
+    "LIGHTWEIGHT REDUCES GPU WORK", "EARLIER REDUCES DETAIL IN DENSE CROWDS",
+    "FAST USES FEWER SHADOW SAMPLES",
+    "LOWER USES SIMPLE MODELS CLOSER TO CAMERA", "OFF HIDES SMOKE, SPARKS AND BLOOD EFFECTS",
+    "OFF STOPS CLOTHING AND FABRIC MOTION", "OFF STOPS FACIAL EXPRESSIONS"};
 
 Estado& ElEstado() {
   static Estado e;
@@ -74,24 +150,37 @@ Estado& ElEstado() {
 }
 
 void Pintar(const Estado& e) {
-  const uint32_t guardada = resolucion::Guardada();
-  const std::string ahora =
-      std::to_string(resolucion::Ancho(resolucion::Aplicada())) + "x" + std::to_string(resolucion::Alto(resolucion::Aplicada()));
-  const char* opcion = e.resolucion == 720 ? "720P  1280x720  (OVERCLOCK)" : "540P   960x540  (STOCK CLOCKS)";
-  char expo[32];
-  std::snprintf(expo, sizeof expo, "%g", e.exposicion);
-  std::vector<std::string> lineas = {
-      "MAX PAYNE 3 - OPTIONS",
-      std::string(e.fila_exposicion ? "  RESOLUTION:  " : "> RESOLUTION:  < ") +
-          opcion + (e.fila_exposicion ? "" : " >"),
-      std::string("    NOW ") + ahora + ", SAVED " +
-          (guardada ? std::to_string(guardada) + "P" : std::string("AUTO")) + " (APPLIES AT THE NEXT START)",
-      std::string(e.fila_exposicion ? "> EXPOSURE:    < " : "  EXPOSURE:    ") + "x" + expo +
-          (e.fila_exposicion ? " >" : "") + "  (BRIGHTNESS; LEFT/RIGHT X2, A SAVES)",
-      "",
-      "LEFT/RIGHT: CHANGE   A: SAVE   B: CLOSE",
-      e.aviso,
-  };
+  const int seleccion = static_cast<int>(e.fila);
+  const int inicio = seleccion / kFilasPorPagina * kFilasPorPagina;
+  std::vector<std::string> lineas = {inicio ? "GRAPHICS 2/2 - SCENE DETAIL" : "GRAPHICS 1/2 - DISPLAY AND RENDERING"};
+  for (int i = inicio; i < std::min(inicio + kFilasPorPagina, kTotalFilas); ++i) {
+    const auto fila = static_cast<Fila>(i);
+    std::string valor;
+    char numero[24];
+    if (fila == Fila::Resolucion) {
+      valor = std::to_string(e.resolucion) + "P";
+    } else if (fila == Fila::Exposicion || fila == Fila::Distancia) {
+      std::snprintf(numero, sizeof numero, "x%.5g", fila == Fila::Exposicion ? e.exposicion : DetalleActual().distancia);
+      valor = numero;
+    } else {
+      const bool activa = Activa(fila, *Interruptor(fila));
+      if (fila == Fila::Shaders) valor = activa ? "LIGHTWEIGHT" : "ORIGINAL";
+      else if (fila == Fila::Multitud) valor = activa ? "EARLIER" : "STANDARD";
+      else if (fila == Fila::Sombras) valor = activa ? "FAST" : "FULL";
+      else valor = activa ? "ON" : "OFF";
+    }
+    lineas.push_back(std::string(i == seleccion ? "> " : "  ") + kNombres[i] + ": " + valor);
+  }
+  if (!e.aviso.empty()) {
+    lineas.push_back(e.aviso);
+  } else if (e.fila == Fila::Resolucion) {
+    const auto guardada = resolucion::Guardada();
+    const std::string proxima = guardada ? std::to_string(guardada) + "P" : "AUTO";
+    lineas.push_back("NOW " + std::to_string(resolucion::Aplicada()) + "P  SAVED " + proxima + "  RESTART TO APPLY");
+  } else {
+    lineas.emplace_back(kAyuda[seleccion]);
+  }
+  lineas.emplace_back("UP/DOWN ROW  LEFT/RIGHT SET  A SAVE  B CLOSE");
   rex::ui::FijarSuperposicion(std::move(lineas));
 }
 
@@ -105,8 +194,8 @@ bool Filtro(size_t ranura, uint64_t botones) {
     if ((botones & kCombinacion) != kCombinacion || !(nuevos & kCombinacion)) return false;
     e.abierto = true;
     e.resolucion = resolucion::Elegida();
-    e.fila_exposicion = false;
-    e.exposicion = REXCVAR_GET(mp3_exposicion);
+    e.fila = Fila::Resolucion;
+    e.exposicion = Exposicion();
     e.aviso.clear();
     REXLOG_INFO("mp3: menu de opciones abierto");
     Pintar(e);
@@ -119,32 +208,43 @@ bool Filtro(size_t ranura, uint64_t botones) {
     return true;
   }
   if (nuevos & (kArriba | kAbajo)) {
-    e.fila_exposicion = !e.fila_exposicion;
+    constexpr int filas = static_cast<int>(Fila::Cantidad);
+    const int paso = (nuevos & kAbajo) ? 1 : filas - 1;
+    e.fila = static_cast<Fila>((static_cast<int>(e.fila) + paso) % filas);
     e.aviso.clear();
     Pintar(e);
   } else if (nuevos & (kIzquierda | kDerecha)) {
     const bool derecha = (nuevos & kDerecha) != 0;
-    if (e.fila_exposicion) {
-      // The brightness row: x2 up, /2 down, 1/512 to 8; applied at once, so the change is visible behind the menu.
-      e.exposicion = std::min(8.0, std::max(1.0 / 512.0, e.exposicion * (derecha ? 2.0 : 0.5)));
-      REXCVAR_SET(mp3_exposicion, e.exposicion);
-      e.aviso.clear();
+    e.aviso.clear();
+    if (Opcion* opcion = Interruptor(e.fila)) {
+      const bool activa = !Activa(e.fila, *opcion);
+      opcion->valor.store(activa, std::memory_order_relaxed);
+      REXLOG_INFO("[menu] {} {}", kNombres[static_cast<int>(e.fila)], activa);
+    } else if (e.fila == Fila::Distancia) {
+      constexpr std::array<double, 5> pasos = {0.25, 0.4, 0.55, 0.75, 1.0};
+      const double actual = DetalleActual().distancia;
+      auto it = derecha ? std::upper_bound(pasos.begin(), pasos.end(), actual) :
+                          std::lower_bound(pasos.begin(), pasos.end(), actual);
+      if (!derecha && it != pasos.begin()) --it;
+      // Preserve values below the menu range if the TOML already requests one.
+      const double nueva = derecha ? (it == pasos.end() ? pasos.back() : *it) : std::min(actual, *it);
+      distancia.store(nueva, std::memory_order_relaxed);
+      REXLOG_INFO("[menu] character LOD distance x{}", nueva);
+    } else if (e.fila == Fila::Exposicion) {
+      e.exposicion = std::clamp(e.exposicion * (derecha ? 2.0 : 0.5), 1.0 / 512.0, 8.0);
+      exposicion_elegida.store(e.exposicion, std::memory_order_relaxed);
       REXLOG_INFO("mp3: exposicion {}", e.exposicion);
     } else {
       e.resolucion = e.resolucion == 720 ? 540 : 720;
-      e.aviso.clear();
     }
     Pintar(e);
   } else if (nuevos & kAceptar) {
-    if (e.fila_exposicion) {
-      const bool guardado = GuardarExposicion(e.exposicion);
-      e.aviso = guardado ? "SAVED. USED AT EVERY START" : "COULD NOT SAVE (SD CARD?)";
-      REXLOG_INFO("mp3: exposicion {} {}", e.exposicion, guardado ? "guardada" : "NO guardada");
-    } else {
-      const bool guardado = resolucion::Guardar(e.resolucion);
-      e.aviso = guardado ? "SAVED. RESTART THE GAME TO APPLY IT" : "COULD NOT SAVE (SD CARD?)";
-      REXLOG_INFO("mp3: resolucion {}p {}", e.resolucion, guardado ? "guardada" : "NO guardada");
-    }
+    bool guardado;
+    if (Opcion* opcion = Interruptor(e.fila)) guardado = GuardarNumero(opcion->archivo, Activa(e.fila, *opcion));
+    else if (e.fila == Fila::Distancia) guardado = GuardarNumero(kArchivoDistancia, DetalleActual().distancia);
+    else if (e.fila == Fila::Exposicion) guardado = GuardarNumero(kArchivoExposicion, e.exposicion);
+    else guardado = resolucion::Guardar(e.resolucion);
+    e.aviso = guardado ? "SELECTION SAVED" : "COULD NOT SAVE (SD CARD?)";
     Pintar(e);
   }
   return true;  // the game does not see the controller while the menu is open
@@ -152,12 +252,35 @@ bool Filtro(size_t ranura, uint64_t botones) {
 
 }  // namespace
 
+double Exposicion() {
+  const double elegida = exposicion_elegida.load(std::memory_order_relaxed);
+  return elegida > 0.0 ? elegida : REXCVAR_GET(mp3_exposicion);
+}
+
+bool ShadersLigeros() { return shaders.Actual(); }
+bool LodMultitud() { return multitud.Actual(); }
+int FiltroSombrasElegido() { return sombras.valor.load(std::memory_order_relaxed); }
+
+DetalleEscena DetalleActual() {
+  const double elegida = distancia.load(std::memory_order_relaxed);
+  return {elegida > 0.0 ? elegida : REXCVAR_GET(mp3_lod_peds),
+          Activa(Fila::Particulas, particulas), Activa(Fila::Tela, tela), Activa(Fila::Caras, caras)};
+}
+
 void Instalar(rex::Runtime& runtime) {
   (void)runtime;
-  if (const double guardada = ExposicionGuardada()) {
-    REXCVAR_SET(mp3_exposicion, guardada);
-    REXLOG_INFO("mp3: exposicion guardada {}", guardada);
-  }
+  exposicion_elegida.store(LeerNumero(kArchivoExposicion, 1.0 / 512.0, 8.0, 0.0), std::memory_order_relaxed);
+  CargarOpcion(shaders, REXCVAR_GET(mp3_shaders_ligeros));
+  CargarOpcion(multitud, REXCVAR_GET(mp3_lod_multitud));
+  sombras_configuradas.store(REXCVAR_GET(nfsmw_nativo_pcf_barato), std::memory_order_relaxed);
+  CargarOpcion(sombras, -1);
+  CargarOpcion(particulas, -1);
+  CargarOpcion(tela, -1);
+  CargarOpcion(caras, -1);
+  distancia.store(LeerNumero(kArchivoDistancia, 0.1, 1.0, 0.0), std::memory_order_relaxed);
+  const auto escena = DetalleActual();
+  REXLOG_INFO("mp3: shaders ligeros {}, LOD multitud {}, LOD personajes x{}, particulas {}, tela {}, caras {}",
+              ShadersLigeros(), LodMultitud(), escena.distancia, escena.particulas, escena.tela, escena.caras);
   rex::input::FijarFiltroMando(&Filtro);
   REXLOG_INFO("mp3: menu de opciones con ZL + ZR + Menos (resolucion guardada: {}, por defecto {}p)",
               resolucion::Guardada(), resolucion::PorDefecto());

@@ -1,0 +1,578 @@
+diff --git a/include/rex/x360/deko/limites_sombra.h b/include/rex/x360/deko/limites_sombra.h
+index 3eb2917..c960ee9 100644
+--- a/include/rex/x360/deko/limites_sombra.h
++++ b/include/rex/x360/deko/limites_sombra.h
+@@ -12,7 +12,7 @@ struct LimitesSombra {
+ // The rigid caster VS transforms xyz by rows 0..3, then by shadow rows 57..60.
+ // Bound each multiply-add separately in world and clip space. The outward
+ // allowance covers float rounding, cancellation, and denormals on the GPU.
+-inline bool FueraDelFoco(const LimitesSombra& box, const float* world, const float* shadow) {
++inline bool FueraDelFoco(const LimitesSombra& box, const float* world, const float* shadow, bool recortar_z = false) {
+   auto transform = [](const LimitesSombra& in, const float* matrix, int col, float& lo, float& hi) {
+     lo = hi = matrix[12 + col];
+     float scale = std::abs(lo);
+@@ -34,13 +34,15 @@ inline bool FueraDelFoco(const LimitesSombra& box, const float* world, const flo
+   if (!transform(scene, shadow, 3, w0, w1)) return false;
+   if (w1 < 0) return true;
+   // Enabled only for a normal clipped viewport >=64 pixels. Include the
+-  // shader's half-pixel translation in both directions. Never cull on Z.
++  // shader's half-pixel translation in both directions.
+   const float edge = w1 + std::max(std::abs(w0), w1) / 32.0f;
+   for (int axis = 0; axis < 2; ++axis) {
+     float lo, hi;
+     if (transform(scene, shadow, axis, lo, hi) && (lo > edge || hi < -edge)) return true;
+   }
+-  return false;
++  // The clipped Direct3D path uses deko's [0,w] clip volume without depth clamp.
++  float z0, z1;
++  return recortar_z && transform(scene, shadow, 2, z0, z1) && (z1 < 0 || z0 > w1);
+ }
+ 
+ }  // namespace rex::x360
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index e1b1ad9..8eba0b1 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -70,7 +70,7 @@ using ::rex::x360::EntradaShader;
+ struct PendienteEstencil {
+   const struct ImagenDk* origen = nullptr;
+   uint64_t serie_origen = 0;
+-  int32_t u[12] = {};
++  int32_t u[16] = {};
+   uint32_t y0 = 0, y1 = 0, ancho = 0, ranura = 0, ranura_estencil = 0;
+   uint32_t desde = 0, cuantas = 0;  // the destination's tiles (relative to its base)
+   uint8_t bits = 0;
+@@ -91,6 +91,8 @@ struct ImagenDk {
+   // A 7e3 target resolved into k_16_16_16_16 or k_16_16: it holds the 16-bit integers (v x 2^copy exp bias), which a
+   // fetch as a fraction divides by 65535 (texturas.cpp).
+   bool entero16 = false;
++  // A complete, clamped 7e3 resolve with scale <= 1 into this revision.
++  uint64_t hdr_version = UINT64_MAX, hdr_serie = 0, hdr_escritura = 0, hdr_epoch = 0;
+   // x360_resolve_exp_previsto: the power of two the resolve already applied beyond its exp bias (the exp_adjust the
+   // last fetch of this texture used), so a fetch with that exp_adjust samples it directly instead of a scaled copy.
+   int8_t exp_previo = 0;
+@@ -281,7 +283,7 @@ class RenderDk final : public DestinosNativos {
+   // The barriers around copy engine transfers (copies, read-backs), only where there is a hazard: before a transfer
+   // if 3D work was recorded since the last barrier, and after one before the next 3D work (HayTrabajo3D). The copy
+   // engine runs its transfers one after another (non-pipelined, with flush), so transfers need nothing between them.
+-  void AntesDeTransferir();
++  void AntesDeTransferir(bool escribe_imagen = true);
+   void AntesDe3D();
+   bool trabajo_3d_sin_barrera_ = true;  // 3D work since the last Full barrier
+   bool transferencia_sin_barrera_ = false;  // a transfer since the last Full barrier
+@@ -305,6 +307,8 @@ class RenderDk final : public DestinosNativos {
+   ImagenDk* EdramVistaReducible(const ImagenDk& vista, uint32_t filas);
+   bool rop_sin_barrera_ = true;
+   uint64_t foco_probados_ = 0, foco_descartados_ = 0, resolves_reusados_ = 0;
++  std::array<uint64_t, 6> resolve_motivos_{};
++  uint64_t bytes_hdr_ahorrados_ = 0;
+   uint64_t epoch_resolve_ = 0;  // transfers and untracked/deferred writers
+   uint32_t diag_swaps_ = 0;  // x360_diag_swaps
+   // x360_texturas_por_escritura: rechecks a bulk write caused, and content changes found with and without one.
+@@ -348,8 +352,8 @@ class RenderDk final : public DestinosNativos {
+   bool fuerza_barrera_copia_ = false;
+   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0;
+   uint64_t copias_directas_ = 0, informe_copias_directas_ = 0;
+-  DkShader fs_copia_directa_[2]{};  // color, 7e3
+-  bool fs_copia_directa_valido_[2]{};
++  DkShader fs_copia_directa_[7]{};  // color, 7e3, depth, then 1/4 and 4 for color and 7e3
++  bool fs_copia_directa_valido_[7]{};
+   DkShader fs_copia_color_{}, fs_copia_profundidad_{}, fs_copia_signo_{};
+   bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false, fs_copia_signo_valido_ = false;
+   // The copy out of a k_2_10_10_10_FLOAT target (7e3): what that format can hold (Copiar3D's limitar_7e3).
+@@ -551,7 +555,10 @@ class RenderDk final : public DestinosNativos {
+   bool EdramShaders();
+   // A depth image's stencil as a texture (usampler2D).
+   uint32_t VistaEstencil(const ImagenDk& imagen);
+-  DkShader fs_edram_color_{}, fs_edram_z_{};
++  DkShader fs_edram_color_{}, fs_edram_z_{}, fs_edram_z_filas_{};
++  bool edram_z_filas_valido_ = false;
++  std::array<DkShader, 3> edram_color_simple_{};
++  std::array<bool, 3> edram_simple_valido_{};
+   int32_t edram_shaders_ = 0;  // 0 not tried, 1 ready, -1 failed
+   uint64_t edram_transferencias_ = 0, edram_pixeles_ = 0, edram_sin_soporte_ = 0, edram_fotogramas_ = 0;
+   uint64_t edram_borrados_ = 0, edram_estencil_pasadas_ = 0;
+diff --git a/include/rex/x360/deko/resolve_color.h b/include/rex/x360/deko/resolve_color.h
+index c35372d..32ff866 100644
+--- a/include/rex/x360/deko/resolve_color.h
++++ b/include/rex/x360/deko/resolve_color.h
+@@ -4,13 +4,13 @@
+ 
+ namespace rex::x360 {
+ 
+-// Only used for a complete 1:1 color resolve starting at (0,0) on both images.
++// Only used for a complete color resolve starting at (0,0) on both images.
+ // The image identities then also fix the rectangle and the host formats.
+ struct FirmaResolve {
+   uint64_t trabajo, epoch, serie_origen, escritura_origen, serie_destino, escritura_destino, version;
+   uint32_t formato;
+   float escala;
+-  bool sanear;
++  bool sanear, reducir2x2;
+   bool operator==(const FirmaResolve&) const = default;
+ };
+ 
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index cfcd499..cf8ae69 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -395,13 +395,17 @@ void main() {
+ // A single sample at the destination pixel. The ordinary and 7e3 variants need no uniform buffer.
+ constexpr const char* kFsCopiaDirecta = R"(
+ layout(binding = 0) uniform sampler2D origen;
++#ifndef COPIAR_Z
+ layout(location = 0) out vec4 color;
++#endif
+ void main() {
+   vec4 t = texelFetch(origen, ivec2(gl_FragCoord.xy), 0);
+-#ifdef LIMITAR_7E3
+-  color = vec4(greaterThan(t, vec4(0.0))) * min(t, vec4(31.875, 31.875, 31.875, 1.0));
++#ifdef COPIAR_Z
++  gl_FragDepth = t.r;
++#elif defined(LIMITAR_7E3)
++  color = (vec4(greaterThan(t, vec4(0.0))) * min(t, vec4(31.875, 31.875, 31.875, 1.0))) * FACTOR;
+ #else
+-  color = t;
++  color = FACTOR * t;
+ #endif
+ }
+ )";
+@@ -870,8 +874,8 @@ void RenderDk::BarreraTransferencia() {
+   ++barreras_;
+ }
+ 
+-void RenderDk::AntesDeTransferir() {
+-  ++epoch_resolve_;
++void RenderDk::AntesDeTransferir(bool escribe_imagen) {
++  if (escribe_imagen) ++epoch_resolve_;
+   if (trabajo_3d_sin_barrera_) {
+     BarreraTransferencia();  // the draws that wrote the source, and the ones that sampled the destination
+     trabajo_3d_sin_barrera_ = false;
+@@ -920,8 +924,13 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   AsegurarTrabajo();
+   EmitirCieloPendiente();  // the copy binds other targets
+-  const bool directa = !z && !modos_signo && !solo_finito && !reducir2x2 && escala == 1.0f &&
+-                       x0 == dx && y0 == dy && fs_copia_directa_valido_[limitar_7e3] && REXCVAR_GET(x360_copias_directas);
++  int shader_directo = z ? 2 : int(limitar_7e3);
++  if (escala != 1.0f) {
++    shader_directo = !z && (escala == 0.25f || escala == 4.0f)
++        ? 3 + int(escala == 4.0f) + 2 * int(limitar_7e3) : -1;
++  }
++  const bool directa = !modos_signo && !solo_finito && !reducir2x2 && shader_directo >= 0 &&
++                       x0 == dx && y0 == dy && fs_copia_directa_valido_[shader_directo] && REXCVAR_GET(x360_copias_directas);
+   deko::Subida ubo{};
+   if (!directa) {
+     ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+@@ -1005,7 +1014,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+   const DkShader* shaders[2] = {&vs_salida_,
+-                                directa       ? &fs_copia_directa_[limitar_7e3]
++                                directa       ? &fs_copia_directa_[shader_directo]
+                                 : z           ? &fs_copia_profundidad_
+                                 : modos_signo ? &fs_copia_signo_
+                                 : limitar_7e3 ? &fs_copia_7e3_
+@@ -1897,16 +1906,28 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // A k_32_FLOAT one kept to real values (x360_f14_sanear) goes through the 3D engine's clamp even when it is read
+         // back: GTA IV's luminance chain is mostly such small resolves (80x45 down to the 8x1 exposure).
+         const bool sanear_f14 = formato_color == 14 && REXCVAR_GET(x360_f14_sanear);
+-        const bool cacheable = !reducida && !encoger && !se_lee && !capa && !a_frontal &&
++        const bool cacheable = !encoger && !se_lee && !capa && !a_frontal &&
+             !x0 && !y0 && !dx && !dy && ancho == resuelta->imagen.ancho && alto == resuelta->imagen.alto &&
+             REXCVAR_GET(x360_reusar_resolve);
+         auto firma = [&]() -> FirmaResolve {
+-          return {trabajo_, epoch_resolve_, destino_render->serie, destino_render->escritura_color,
++          const ImagenDk& fuente = reducida ? *reducida : *destino_render;
++          return {trabajo_, epoch_resolve_, fuente.serie, fuente.escritura_color,
+                   resuelta->imagen.serie, resuelta->imagen.escritura_color, resuelta->imagen.version,
+-                  formato_color, escala_8bits, sanear_f14};
++                  formato_color, escala_8bits, sanear_f14, reducida != nullptr};
+         };
+         bool escalada_3d = false;
+-        if (cacheable && resuelta->ultima_copia == firma()) {
++        const auto actual = firma();
++        const auto& anterior = resuelta->ultima_copia;
++        const bool repetir = cacheable && anterior == actual;
++        if (!repetir) {
++          const unsigned motivo = !cacheable ? 0 : !anterior.serie_origen ? 1 :
++              anterior.serie_origen != actual.serie_origen || anterior.escritura_origen != actual.escritura_origen ? 2 :
++              anterior.serie_destino != actual.serie_destino || anterior.escritura_destino != actual.escritura_destino ||
++                  anterior.version != actual.version ? 3 :
++              anterior.epoch != actual.epoch || anterior.trabajo != actual.trabajo ? 4 : 5;
++          ++resolve_motivos_[motivo];
++        }
++        if (repetir) {
+           escalada_3d = true;
+           ++resolves_reusados_;
+         } else if (encoger || (se_lee && escala_exp == 1.0f && !sanear_f14) ||
+@@ -1939,6 +1960,15 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         resuelta->imagen.exp_previo = int8_t(escalada_3d ? exp_previo : 0);
+         resuelta->imagen.entero16 =
+             (formato_destino == 25 || formato_destino == 26) && (formato_color == 3 || formato_color == 12);
++        if (escalada_3d && fs_copia_7e3_valido_ && (formato_color == 3 || formato_color == 12) &&
++            escala_8bits <= 1.0f && !capa && !dx && !dy && ancho == resuelta->imagen.ancho &&
++            alto == resuelta->imagen.alto && resuelta->imagen.capas == 1 &&
++            resuelta->imagen.formato == DkImageFormat_RGBA16_Float) {
++          resuelta->imagen.hdr_version = resuelta->imagen.version;
++          resuelta->imagen.hdr_serie = resuelta->imagen.serie;
++          resuelta->imagen.hdr_escritura = resuelta->imagen.escritura_color;
++          resuelta->imagen.hdr_epoch = epoch_resolve_;
++        }
+         SombraMinimoResueltaEscrita(base_resuelta);
+         ++copias_;
+         destino_render->sin_resolver = false;  // what it holds is a texture now
+@@ -2719,7 +2749,7 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+   const DkImageRect rect = {dx, dy, 0, ancho, alto, 1};
+   const DkCopyBuf destino = {lectura_gpu_ + offset, ancho * 4, ancho * 4 * alto};
+   // A transfer like the resolve: the copy engine runs them in order, and CerrarTrabajo waits for it before the fence.
+-  AntesDeTransferir();
++  AntesDeTransferir(false);
+   dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &destino, 0);
+   l.pendientes.push_back({offset, reg.rb_copy_dest_base, x0, y0, ancho, alto, reg.rb_copy_dest_pitch & 0x3FFF,
+                           (reg.rb_copy_dest_pitch >> 16) & 0x3FFF, reg.rb_copy_dest_info});
+@@ -2873,12 +2903,15 @@ bool RenderDk::CrearShadersSalida() {
+   }
+   const deko::Compilador::Resultado color = compilador_.Compilar(false, kFsCopiaColor);
+   fs_copia_color_valido_ = color.ok && nucleo_.CargarShader(fs_copia_color_, color.dksh, "copia de color");
+-  for (int hdr = 0; hdr < 2; ++hdr) {
++  for (int modo = 0; modo < 7; ++modo) {
+     std::string glsl = "#version 460\n";
+-    if (hdr) glsl += "#define LIMITAR_7E3\n";
++    if (modo == 2) glsl += "#define COPIAR_Z\n";
++    glsl += (modo == 3 || modo == 5) ? "#define FACTOR 0.25\n" :
++            (modo == 4 || modo == 6) ? "#define FACTOR 4.0\n" : "#define FACTOR 1.0\n";
++    if (modo == 1 || modo >= 5) glsl += "#define LIMITAR_7E3\n";
+     const auto fs = compilador_.Compilar(false, glsl + kFsCopiaDirecta);
+-    fs_copia_directa_valido_[hdr] = fs.ok && nucleo_.CargarShader(fs_copia_directa_[hdr], fs.dksh, "copia directa");
+-    if (!fs_copia_directa_valido_[hdr]) REXLOG_WARN("[deko3d] copia directa (7e3={}): se usa la general: {}", hdr, fs.log);
++    fs_copia_directa_valido_[modo] = fs.ok && nucleo_.CargarShader(fs_copia_directa_[modo], fs.dksh, "copia directa");
++    if (!fs_copia_directa_valido_[modo]) REXLOG_WARN("[deko3d] copia directa (modo={}): se usa la general: {}", modo, fs.log);
+   }
+   const deko::Compilador::Resultado signo = compilador_.Compilar(false, kFsCopiaSigno);
+   fs_copia_signo_valido_ = signo.ok && nucleo_.CargarShader(fs_copia_signo_, signo.dksh, "copia con signo");
+@@ -3445,6 +3478,11 @@ void RenderDk::InformePeriodico() {
+       frontal_apagado_ ? "APAGADO por una lectura tardia" : "activo", double(bandas_completadas_ - informe_bandas_) / fotogramas,
+       dibujos ? double(registros_empujados_ - informe_registros_empujados_) / double(dibujos) : 0.0,
+       dibujos ? double(empujes_ - informe_empujes_) / double(dibujos) : 0.0);
++  X360_INFORME("[deko3d] vistas HDR x4 compactas: {} MiB de escrituras ahorrados en total", bytes_hdr_ahorrados_ >> 20);
++  X360_INFORME("[deko3d] resolves copiados (total): fuera de ruta {}, sin copia previa {}, origen escrito o cambiado {}, "
++               "destino escrito o cambiado {}, transferencia o trabajo {}, conversion {}",
++               resolve_motivos_[0], resolve_motivos_[1], resolve_motivos_[2], resolve_motivos_[3],
++               resolve_motivos_[4], resolve_motivos_[5]);
+   X360_INFORME("[deko3d] acumulado: focos {} mallas probadas, {} descartadas; {} resolves completos reusados",
+                foco_probados_, foco_descartados_, resolves_reusados_);
+   X360_INFORME(
+@@ -3545,7 +3583,7 @@ void RenderDk::InformeDelPerfil() {
+     uint64_t color = 0, profundidad = 0;
+   };
+   std::unordered_map<uint64_t, Pase> pases;
+-  std::unordered_map<const DkShader*, Suma> por_ps, por_vs;
++  std::unordered_map<const DkShader*, Suma> por_ps, por_vs, por_ps_320;
+   std::array<Suma, kGpuCategorias> por_categoria{};
+   double total = 0;
+   for (size_t i = 0; i < perfil_marcas_.size(); ++i) {
+@@ -3574,6 +3612,7 @@ void RenderDk::InformeDelPerfil() {
+     }
+     sumar(pase->second.suma);
+     sumar(por_ps[m.ps]);
++    if (m.categoria == kGpu320) sumar(por_ps_320[m.ps]);
+     sumar(por_vs[m.vs]);
+     sumar(por_categoria[std::min<uint32_t>(m.categoria, kGpuCategorias - 1)]);
+   }
+@@ -3651,6 +3690,7 @@ void RenderDk::InformeDelPerfil() {
+   };
+   shaders(por_ps, "PS", 15);
+   shaders(por_vs, "VS", 6);
++  shaders(por_ps_320, "PS pases 320-639", 4);
+   InformeCopiasDelPerfil();
+ }
+ 
+@@ -3876,7 +3916,7 @@ void RenderDk::VolcarResuelta(const ImagenDk& imagen, uint32_t base, uint32_t fo
+   if (volcado_.size() >= 200 || volcado_usados_ + bytes > kBytesVolcado) {
+     return;
+   }
+-  AntesDeTransferir();
++  AntesDeTransferir(false);
+   const DkImageView vista = VistaCompleta(imagen.imagen);
+   const DkImageRect rect = {0, 0, 0, imagen.ancho, alto, 1};
+   const DkCopyBuf destino = {volcado_gpu_ + volcado_usados_, imagen.ancho * bpp, bytes};
+@@ -3899,7 +3939,7 @@ void RenderDk::SondarTexel(const ImagenDk& imagen, uint32_t x, uint32_t y, std::
+   const uint32_t bpp = imagen.formato == DkImageFormat_RGBA16_Float || imagen.formato == DkImageFormat_RG32_Float ? 8
+                        : imagen.formato == DkImageFormat_RGBA32_Float                                             ? 16
+                                                                                                                   : 4;
+-  AntesDeTransferir();
++  AntesDeTransferir(false);
+   const DkImageView vista = VistaCompleta(imagen.imagen);
+   const DkImageRect rect = {x, y, 0, 1, 1, 1};
+   const DkCopyBuf destino = {sonda_gpu_ + DkGpuAddr(sondas_texel_.size()) * 16, bpp, bpp};
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index a2f6bb7..c9f5cf1 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -2154,7 +2154,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+             std::memcpy(world, r + kRegConstantesVs, sizeof(world));
+             std::memcpy(shadow, r + kRegConstantesVs + 57 * 4, sizeof(shadow));
+             ++foco_probados_;
+-            if (FueraDelFoco(*box, world, shadow)) {
++            const bool recortar_z = (r[gr::XE_GPU_REG_PA_CL_CLIP_CNTL] & (1u << 19)) != 0;
++            if (FueraDelFoco(*box, world, shadow, recortar_z)) {
+               ++foco_descartados_;
+               return true;
+             }
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index a5d01ed..bd3d08d 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -136,31 +136,36 @@ layout(std140, binding = 0) uniform Transferencia {
+   ivec4 destino;
+   ivec4 origen;
+   ivec4 tejas;
++  ivec4 mapa; // aligned rows, source offset in sample rows, reciprocal tile pitch, reserved
+ } t;
+ 
+-// Integer division on this GPU is a float estimate (uam warns of the precision lost): corrected to the exact quotient.
+-int Dividir(int a, int b) {
+-  int q = int(float(a) / float(b));
+-  if (q * b > a) --q;
+-  else if ((q + 1) * b <= a) ++q;
+-  return q;
++// Samples of one pixel never straddle an EDRAM tile: 40/80 columns and
++// 16 rows are multiples of both sample grid dimensions.
++ivec2 MuestraAlineada(ivec2 pixel) {
++  if (t.tejas.w == 2) return pixel;
++  ivec2 d = ivec2(t.destino.z >> 1, t.destino.z >> 5) & 1;
++  ivec2 o = ivec2(t.origen.z >> 1, t.origen.z >> 5) & 1;
++  return ((pixel << d) + ivec2(0, t.mapa.y)) >> o;
+ }
+ 
+-// The source pixel that holds this destination sample, or (-1, -1) if the sample is not in the tiles transferred.
+-// sx and sy are 1 or 2: shifts.
+-ivec2 MuestraOrigen(ivec2 pixel, int i, int j) {
+-  int lx = (t.destino.z >> 1) & 1, ly = (t.destino.z >> 5) & 1, ancho = t.destino.z >> 8;
+-  int x = (pixel.x << lx) + i, y = (pixel.y << ly) + j;
+-  int columna = Dividir(x, ancho);
+-  int teja = (t.destino.x + (y >> 4) * t.destino.y + columna) & 2047;
+-  if (((teja - t.tejas.x) & 2047) >= t.tejas.y) return ivec2(-1);
+-  if (t.tejas.w == 2) return pixel;  // the same pixel (x360_edram_z_por_pixel)
+-  int ox = x - columna * ancho, oy = y & 15;
+-  int relativa = (teja - t.origen.x) & 2047;
+-  int fila = Dividir(relativa, t.origen.y);
+-  int olx = (t.origen.z >> 1) & 1, oly = (t.origen.z >> 5) & 1, oancho = t.origen.z >> 8;
+-  int fx = (relativa - fila * t.origen.y) * oancho + ox, fy = fila * 16 + oy;
+-  return ivec2(fx >> olx, fy >> oly);
++ivec2 PrimeraMuestra(ivec2 pixel) {
++  ivec2 d = ivec2(t.destino.z >> 1, t.destino.z >> 5) & 1;
++  ivec2 o = ivec2(t.origen.z >> 1, t.origen.z >> 5) & 1;
++  ivec2 samplePos = pixel << d;
++  if (t.mapa.x != 0) return MuestraAlineada(pixel);
++  int width = t.destino.z >> 8;
++  int column = width == 80 ? samplePos.x / 80 : samplePos.x / 40;
++  int tile = (t.destino.x + (samplePos.y >> 4) * t.destino.y + column) & 2047;
++  if (((tile - t.tejas.x) & 2047) >= t.tejas.y) return ivec2(-1);
++  if (t.tejas.w == 2) return pixel;
++  int relative = (tile - t.origen.x) & 2047;
++  // floor(65536 / pitch) underestimates the quotient by at most one
++  // for the 2048 tiles. Products fit comfortably in a signed int.
++  int row = (relative * t.mapa.z) >> 16;
++  int col = relative - row * t.origen.y;
++  if (col >= t.origen.y) { ++row; col -= t.origen.y; }
++  return ivec2(col * (t.origen.z >> 8) + samplePos.x - column * width,
++               row * 16 + (samplePos.y & 15)) >> o;
+ }
+ )";
+ 
+@@ -220,31 +225,35 @@ vec4 Desempaquetar(int f, uint b) {
+   return unpackUnorm4x8(b);
+ }
+ 
++vec4 Leer(ivec2 p) {
++  vec4 v = texelFetch(fuente, p, 0);
++#if defined(RG16_A_RGBA8)
++  return unpackUnorm4x8(Empaquetar(4, v));
++#elif defined(RGBA8_A_RG16)
++  return Desempaquetar(4, packUnorm4x8(v));
++#else
++  if (t.tejas.z == 1) return Desempaquetar(t.destino.w, Empaquetar(t.origen.w, v));
++  if (t.origen.w == 3) return vec4(greaterThan(v, vec4(0.0))) * min(v, vec4(31.875, 31.875, 31.875, 1.0));
++  return v;
++#endif
++}
++
+ void main() {
+-  ivec2 pixel = ivec2(gl_FragCoord.xy);
++  ivec2 p = PrimeraMuestra(ivec2(gl_FragCoord.xy));
++  if (p.x < 0) discard;
++#ifdef UNA_MUESTRA
++  color = Leer(p);
++#else
+   int sx = t.destino.z & 15, sy = (t.destino.z >> 4) & 15;
+-  vec4 suma = vec4(0.0);
+-  int n = 0;
++  // With two source samples on an axis a destination pixel's two
++  // neighbours map to the same source texel. Keep the guest's sum order.
++  ivec2 stepXY = ivec2((t.origen.z & 15) == 1, ((t.origen.z >> 4) & 15) == 1);
++  vec4 sum = vec4(0.0);
+   for (int j = 0; j < sy; ++j) {
+-    for (int i = 0; i < sx; ++i) {
+-      ivec2 p = MuestraOrigen(pixel, i, j);
+-      if (p.x < 0) continue;
+-      vec4 v = texelFetch(fuente, p, 0);
+-      if (t.tejas.z == 1) {
+-        v = Desempaquetar(t.destino.w, Empaquetar(t.origen.w, v));
+-      } else if (t.origen.w == 3) {
+-        // A 7e3 target holds what its writes were clamped to; the host image (RGBA16_Float) does not clamp.
+-        // NaN compares false (as the resolve's kFsCopia7e3): 0. clamp() would give 31.875 on this GPU, a white pixel.
+-        v = vec4(greaterThan(v, vec4(0.0))) * min(v, vec4(31.875, 31.875, 31.875, 1.0));
+-      }
+-      suma += v;
+-      ++n;
+-      if (t.tejas.w == 0) break;
+-    }
+-    if (n > 0 && t.tejas.w == 0) break;
++    for (int i = 0; i < sx; ++i) sum += Leer(p + ivec2(i, j) * stepXY);
+   }
+-  if (n == 0) discard;
+-  color = suma / float(n);
++  color = sum / float(sx * sy);
++#endif
+ }
+ )";
+ 
+@@ -254,15 +263,12 @@ constexpr const char* kFsEdramProfundidad = R"(
+ layout(binding = 0) uniform sampler2D fuente;
+ layout(binding = 1) uniform usampler2D estencil;
+ void main() {
+-  ivec2 pixel = ivec2(gl_FragCoord.xy);
+-  int sx = t.destino.z & 15, sy = (t.destino.z >> 4) & 15;
+-  ivec2 p = ivec2(-1);
+-  for (int j = 0; j < sy && p.x < 0; ++j) {
+-    for (int i = 0; i < sx && p.x < 0; ++i) {
+-      p = MuestraOrigen(pixel, i, j);
+-    }
+-  }
++#ifdef FILAS_Z
++  ivec2 p = MuestraAlineada(ivec2(gl_FragCoord.xy));
++#else
++  ivec2 p = PrimeraMuestra(ivec2(gl_FragCoord.xy));
+   if (p.x < 0) discard;
++#endif
+   if (t.tejas.z > 0) {
+     // destino.w bit 8: the stencil is not the source's but GTA IV's restore rule, 0xFF where there is depth, 0x80
+     // where there is none (the sky).
+@@ -666,7 +672,7 @@ void RenderDk::EdramEstencilPendiente(ImagenDk& destino, bool ejecutar) {
+       if (!((pe.bits >> bit) & 1)) continue;
+       const deko::Subida b = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+       if (!b) break;
+-      int32_t ub[12];
++      int32_t ub[16];
+       std::memcpy(ub, pe.u, sizeof(ub));
+       ub[10] = int32_t(bit + 1);
+       std::memcpy(b.cpu, ub, sizeof(ub));
+@@ -693,6 +699,14 @@ bool RenderDk::EdramShaders() {
+     REXLOG_ERROR("[edram] no se pudieron compilar las transferencias: {} / {}", c.log, z.log);
+     return false;
+   }
++  const char* const formatos[] = {"", "#define RG16_A_RGBA8\n", "#define RGBA8_A_RG16\n"};
++  for (size_t i = 0; i < edram_color_simple_.size(); ++i) {
++    const auto fs = compilador_.Compilar(false, std::string(kFsEdramComun) + "#define UNA_MUESTRA\n" +
++                                                 formatos[i] + kFsEdramColor);
++    edram_simple_valido_[i] = fs.ok && nucleo_.CargarShader(edram_color_simple_[i], fs.dksh, "EDRAM color 1x");
++  }
++  const auto za = compilador_.Compilar(false, std::string(kFsEdramComun) + "#define FILAS_Z\n" + kFsEdramProfundidad);
++  edram_z_filas_valido_ = za.ok && nucleo_.CargarShader(fs_edram_z_filas_, za.dksh, "EDRAM profundidad alineada");
+   edram_shaders_ = 1;
+   return true;
+ }
+@@ -777,13 +791,18 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   }
+   const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+   if (!ubo) return false;
+-  const int32_t u[12] = {int32_t(destino.edram_base), int32_t(gd.tejas_fila),
++  const bool filas_alineadas = gd.tejas_fila == go.tejas_fila && desde % gd.tejas_fila == 0 &&
++      desde_o % go.tejas_fila == 0 && cuantas % gd.tejas_fila == 0 && desde + cuantas <= kTejas &&
++      desde_o + cuantas <= kTejas;
++  const int32_t delta_filas = (int32_t(desde_o / go.tejas_fila) - int32_t(desde / gd.tejas_fila)) * 16;
++  const int32_t u[16] = {int32_t(destino.edram_base), int32_t(gd.tejas_fila),
+                          int32_t(gd.sx | (gd.sy << 4) | (gd.ancho_teja << 8)),
+                          int32_t(destino.edram_formato | (z && edram_estencil_de_z_ ? 0x100u : 0u)),
+                          int32_t(origen.edram_base), int32_t(go.tejas_fila),
+                          int32_t(go.sx | (go.sy << 4) | (go.ancho_teja << 8)), int32_t(origen.edram_formato),
+                          int32_t((destino.edram_base + desde) & (kTejas - 1)), int32_t(cuantas),
+-                         reinterpretar ? 1 : 0, por_pixel ? 2 : 1};
++                         reinterpretar ? 1 : 0, por_pixel ? 2 : 1, int32_t(filas_alineadas), delta_filas,
++                         int32_t(65536 / go.tejas_fila), 0};
+   std::memcpy(ubo.cpu, u, sizeof(u));
+   const uint32_t ranura = VistaDe(origen, 0x688, z ? 0 : 0x688);
+   const bool estencil = z && REXCVAR_GET(x360_edram_estencil);
+@@ -792,7 +811,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   const uint32_t ranura_estencil = estencil ? VistaEstencil(origen) : 0;
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+-  PerfilCopia(!z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
++  PerfilCopia(z && filas_alineadas ? "EDRAM profundidad filas alineadas" : !z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
+               : estencil_bits ? "EDRAM profundidad + 8 pasadas de stencil"
+                               : "EDRAM profundidad",
+               &origen, &destino, ancho, y1 - y0, UINT32_MAX, y0);
+@@ -847,7 +866,14 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   dkCmdBufBindColorWriteState(cmd, &cws);
+   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+-  const DkShader* shaders[2] = {&vs_salida_, z ? &fs_edram_z_ : &fs_edram_color_};
++  const DkShader* fs = z ? &fs_edram_z_ : &fs_edram_color_;
++  if (z && filas_alineadas && edram_z_filas_valido_) fs = &fs_edram_z_filas_;
++  if (!z && gd.sx == 1 && gd.sy == 1) {
++    const unsigned modo = origen.edram_formato == 4 && destino.edram_formato == 0 ? 1 :
++                          origen.edram_formato == 0 && destino.edram_formato == 4 ? 2 : 0;
++    if (edram_simple_valido_[modo]) fs = &edram_color_simple_[modo];
++  }
++  const DkShader* shaders[2] = {&vs_salida_, fs};
+   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+   if (estencil && ranura_estencil) {
+@@ -916,7 +942,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+       if (!edram_estencil_de_z_ && !((origen.edram_estencil_bits >> bit) & 1)) continue;
+       const deko::Subida b = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+       if (!b) break;
+-      int32_t ub[12];
++      int32_t ub[16];
+       std::memcpy(ub, u, sizeof(ub));
+       ub[10] = int32_t(bit + 1);
+       std::memcpy(b.cpu, ub, sizeof(ub));
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index f94b467..90d737f 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -360,8 +360,14 @@ const ImagenDk* RenderDk::ResueltaEscalada(const ImagenDk& resuelta, int32_t exp
+     escaladas_.clear();
+   }
+   // Fetch dimensions are at most 8192; full-size views keep their own cache entry.
++  // Every finite binary16 value in [0,31.875] times four is exactly
++  // representable in binary16, including subnormals. Only use this layout
++  // for the original bounded revision. Unproven views keep the FP32 route.
++  const bool compacta = exp_adjust == 2 && !fraccion_16 && resuelta.formato == DkImageFormat_RGBA16_Float &&
++      resuelta.entero16 && resuelta.hdr_version == resuelta.version && resuelta.hdr_serie == resuelta.serie &&
++      resuelta.hdr_escritura == resuelta.escritura_color && resuelta.hdr_epoch == epoch_resolve_;
+   const uint64_t vista = (uint64_t(ancho) << 32) | (uint64_t(alto) << 16) |
+-                        (fraccion_16 ? 0x100u : 0u) | uint32_t(exp_adjust & 0xFF);
++                        (compacta ? 0x200u : 0u) | (fraccion_16 ? 0x100u : 0u) | uint32_t(exp_adjust & 0xFF);
+   ConvertidaSigno& c = escaladas_[{resuelta.serie, vista}];
+   const float escala = std::ldexp(fraccion_16 ? 1.0f / 65535.0f : 1.0f, exp_adjust);
+   if (!c.imagen.viva) {
+@@ -369,7 +375,7 @@ const ImagenDk* RenderDk::ResueltaEscalada(const ImagenDk& resuelta, int32_t exp
+     // Scaled up, 32-bit: a half float resolve holds up to 65504 (Max Payne 3's HDR x2048), and its bloom read with
+     // exp_adjust +2 went past it to infinity in a half float copy, a white glow over the frame.
+     const DkImageFormat formato = flotante ? resuelta.formato
+-                                  : escala > 1.0f ? DkImageFormat_RGBA32_Float
++                                  : escala > 1.0f && !compacta ? DkImageFormat_RGBA32_Float
+                                                   : DkImageFormat_RGBA16_Float;
+     // These derived images only go from a 3D render target to a texture sampler. Avoid page padding on small views.
+     uint32_t flags = DkImageFlags_UsageRender;
+@@ -387,6 +393,7 @@ const ImagenDk* RenderDk::ResueltaEscalada(const ImagenDk& resuelta, int32_t exp
+     if (!Copiar3D(resuelta, 0, 0, ancho, alto, c.imagen, 0, 0, nullptr, false, escala)) {
+       return nullptr;
+     }
++    if (compacta) bytes_hdr_ahorrados_ += uint64_t(ancho) * alto * 8;
+     if (ancho != resuelta.ancho || alto != resuelta.alto) ++recortes_escalados_;
+     c.version = resuelta.version;
+     ++c.imagen.version;

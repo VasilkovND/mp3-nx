@@ -12,3 +12,20 @@ mp3_perfil_pilas = false
 # The FPS counter at start (ZL + ZR + Up toggles it).
 mp3_fps_al_arrancar = true
 
+# Present the game's composited front buffer, including the pause and HUD draws.
+x360_edram_instalar_escena = false
+x360_edram_escena_bajo_interfaz = false
+x360_edram_interfaz = false
+mp3_tonemapas_cd94 = false
+mp3_bloom_juego = 1.0
+mp3_gamma = 1.15
+# Keep the sampled depth and effect-mask workarounds for the tonemap inputs.
+x360_tonemap_profundidad_lejos = true
+x360_tonemap_mascara_neutra = true
+
+# Also selectable live under SHADERS in the port options.
+mp3_shaders_ligeros = true
+mp3_perfil_lento_ms = 45
+
+# Earlier character LOD under sustained crowd geometry load. Independent of the shader setting.
+mp3_lod_multitud = true

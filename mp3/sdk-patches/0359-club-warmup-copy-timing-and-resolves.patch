@@ -1,0 +1,939 @@
+diff --git a/include/rex/ui/deko3d/cache_dksh.h b/include/rex/ui/deko3d/cache_dksh.h
+index 0cc6e9ea..feb1381a 100644
+--- a/include/rex/ui/deko3d/cache_dksh.h
++++ b/include/rex/ui/deko3d/cache_dksh.h
+@@ -56,7 +56,10 @@ class CacheDksh {
+     auto operator<=>(const Clave&) const = default;
+   };
+   // nullptr if it is not there. Valid until the next Anadir or Cargar.
+-  const std::vector<uint8_t>* Buscar(const Clave& clave) const;
++  struct Lectura {
++    uint64_t ns = 0, bytes = 0, veces = 0;
++  };
++  const std::vector<uint8_t>* Buscar(const Clave& clave, Lectura* lectura = nullptr) const;
+   void Anadir(const Clave& clave, std::vector<uint8_t> dksh);
+   size_t size() const { return entradas_.size() + indice_.size(); }
+   const std::map<Clave, std::vector<uint8_t>>& entradas() const { return entradas_; }
+diff --git a/include/rex/ui/deko3d/glsl.h b/include/rex/ui/deko3d/glsl.h
+index c3b61239..81fa3668 100644
+--- a/include/rex/ui/deko3d/glsl.h
++++ b/include/rex/ui/deko3d/glsl.h
+@@ -52,6 +52,8 @@ struct GlslDeko {
+ // pipeline, and uam has no linking, so the others are removed here and Mesa's front end drops what only fed them.
+ // ~0u keeps them all.
+ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, uint32_t salidas = ~0u);
++// Same active input locations as SpirvAGlsl for a fragment shader, without emitting GLSL.
++uint32_t InterpoladoresDePs(std::span<const uint32_t> espirv);
+ 
+ /*
+  * The bits of the specialization value that change this shader's code. The pipeline key has one value for both
+diff --git a/include/rex/x360/deko/perfil_copia.h b/include/rex/x360/deko/perfil_copia.h
+new file mode 100644
+index 00000000..5e0843e8
+--- /dev/null
++++ b/include/rex/x360/deko/perfil_copia.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++namespace rex::x360 {
++
++struct TiemposCopia {
++  double previo, barrera, operacion;
++};
++
++// deko3d's four-word report stores its GPU clock in the upper 64 bits.
++inline bool LeerTiemposCopia(const uint8_t* informes, double ms_por_tick, TiemposCopia& medida) {
++  uint64_t t[4];
++  for (unsigned i = 0; i < 4; ++i) std::memcpy(&t[i], informes + i * 16 + 8, sizeof(t[i]));
++  if (!t[0] || t[0] > t[1] || t[1] > t[2] || t[2] > t[3]) return false;
++  medida = {double(t[1] - t[0]) * ms_por_tick, double(t[2] - t[1]) * ms_por_tick,
++            double(t[3] - t[2]) * ms_por_tick};
++  return true;
++}
++
++}  // namespace rex::x360
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 44d40429..5ff2eb58 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -241,6 +241,7 @@ class RenderDk final : public DestinosNativos {
+   bool Dibujar(const PeticionDibujo& peticion) override;  // nfsmw_dk_dibujos.cpp
+   void PedirVolcado() override { volcado_pedido_ = true; }
+   bool CargarShaderRectangulos(std::span<const uint8_t> dksh) override;
++  bool PrecargarShader(const EntradaShader& entrada, uint32_t especializacion, uint32_t variante) override;
+   void CargarVarianteRectangulos(std::span<const uint8_t> dksh, uint32_t salidas) override;
+   EstadisticasDibujos EstadisticasDeDibujos() const override;
+   void EsperarSubidas() override {}  // vertices are copied on the ring thread, before Dibujar returns
+@@ -312,6 +313,7 @@ class RenderDk final : public DestinosNativos {
+   uint64_t foco_probados_ = 0, foco_descartados_ = 0, resolves_reusados_ = 0;
+   std::array<uint64_t, 6> resolve_motivos_{};
+   uint64_t parejas_resolve_escritas_ = 0, parejas_resolve_locales_ = 0;
++  uint64_t resolves_filas_fuera_ = 0;
+   uint64_t resolves_parciales_ = 0, pixeles_parciales_ = 0, pixeles_resolve_ahorrados_ = 0;
+   uint64_t bytes_hdr_ahorrados_ = 0;
+   uint64_t epoch_resolve_ = 0;  // transfers and untracked/deferred writers
+@@ -355,7 +357,7 @@ class RenderDk final : public DestinosNativos {
+     copias3d_leidas_.push_back(origen);
+   }
+   bool fuerza_barrera_copia_ = false;
+-  uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0;
++  uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0, barreras_z_fusionadas_ = 0;
+   uint64_t copias_directas_ = 0, informe_copias_directas_ = 0;
+   DkShader fs_copia_directa_[7]{};  // color, 7e3, depth, then 1/4 and 4 for color and 7e3
+   bool fs_copia_directa_valido_[7]{};
+@@ -1072,9 +1074,19 @@ class RenderDk final : public DestinosNativos {
+   uint32_t perfil_dibujos_escena_ = 0;
+   bool perfil_informado_ = false, perfil_base_valida_ = false;
+   uint64_t perfil_ns_envio_ = 0;
++  // Subintervals of the existing draw stages. CPU time excludes waits for a work-slot fence.
++  enum DetallePerfil { kGeomPerfil, kPasePerfil, kShaderPerfil, kEstadoFijoPerfil, kInfoPerfil,
++                       kBuscaPerfil, kCreacionPerfil, kTexturaCpuPerfil, kTexturaSubidaPerfil, kDetallesPerfil };
++  std::array<uint64_t, kDetallesPerfil> perfil_detalle_{};
++  deko::CacheDksh::Lectura perfil_lectura_dksh_{};
++  uint64_t RelojDetallePerfil() const {
++    return perfil_base_valida_ ? deko::AhoraNs() - nucleo_.NsEsperandoValla() : 0;
++  }
+   struct ContadoresPerfil {
+     std::array<uint64_t, 6> etapas{};
+     uint64_t espera = 0, envio = 0, subidas = 0, bytes = 0, directas = 0, rellenos = 0, dibujos = 0;
++    std::array<uint64_t, kDetallesPerfil> detalle{};
++    deko::CacheDksh::Lectura dksh;
+   } perfil_base_;
+   struct FotogramaPerfil {
+     uint64_t id = 0, intervalo = 0;
+@@ -1083,8 +1095,14 @@ class RenderDk final : public DestinosNativos {
+   } perfil_medido_;
+   // The actual slow intervals preceding the instrumented frame, retained until its GPU fence signals.
+   std::array<FotogramaPerfil, 3> perfil_historial_{}, perfil_desencadenantes_{};
+-  // The profiled frame's copies one by one (resolves, EDRAM transfers, restores): each from its start to the next copy
+-  // or category mark, so it holds its barrier and the copy. Their timestamps follow the draws' in perfil_bloque_.
++  // Per sampled operation: front end, prior ROP completion, after the dependency barrier,
++  // and after the operation itself. A DMA sample drains the transfer engine before the last mark.
++  struct LimitesTrabajoPerfil {
++    uint64_t id = 0, inicio_gpu = 0, fin_gpu = 0, envio_cpu = 0;
++  };
++  std::array<LimitesTrabajoPerfil, 64> limites_perfil_{};
++  uint64_t primer_trabajo_perfil_ = 0;
++  void InformeIntervalosDelPerfil() const;
+   struct CopiaPerfil {
+     const char* tipo;
+     uint32_t ancho, alto;  // the rectangle copied
+@@ -1094,13 +1112,17 @@ class RenderDk final : public DestinosNativos {
+     uint32_t origen_y, destino_y;
+     uint64_t barreras;  // barreras_ + barreras_fragmentos_ at its start (a barrier inside it is the difference)
+     uint64_t barreras_fin;
++    bool tras_barrera = false;
+   };
+-  static constexpr uint32_t kCopiasPerfil = 512;
++  static constexpr uint32_t kCopiasPerfil = 512, kBytesCopiaPerfil = 64;
++  static constexpr uint32_t kBytesPerfil = kMarcasPerfil * 32 + kCopiasPerfil * kBytesCopiaPerfil;
+   std::vector<CopiaPerfil> perfil_copias_;
+   bool perfil_copia_abierta_ = false;
+   void PerfilCopia(const char* tipo, const ImagenDk* origen, const ImagenDk* destino, uint32_t ancho, uint32_t alto,
+                    uint32_t origen_y = 0, uint32_t destino_y = 0);
+-  void CerrarPerfilCopia();
++  void PerfilTrasBarrera();
++  void CerrarPerfilCopia(bool esperar_transferencia = false);
++  void DescartarPerfilCopia();
+   ContadoresPerfil ContadoresDelPerfil() const;
+   void PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo);
+   void InformeDelPerfil();
+diff --git a/include/rex/x360/deko/resolve_color.h b/include/rex/x360/deko/resolve_color.h
+index 4b7ab52d..118ccc6f 100644
+--- a/include/rex/x360/deko/resolve_color.h
++++ b/include/rex/x360/deko/resolve_color.h
+@@ -37,16 +37,24 @@ struct EscriturasResolve {
+     ultima = revision;
+   }
+ 
+-  FilasResolve Recorte(const FirmaResolve& anterior, FirmaResolve actual, uint32_t alto) const {
+-    // A previous output with another conversion, physical image, work slot, transfer
+-    // epoch or destination revision gives no guarantee about the rows we would keep.
+-    if (!anterior.serie_origen || actual.serie_origen == actual.serie_destino ||
+-        actual.reducir2x2 || anterior.escritura_origen != base || actual.escritura_origen != ultima ||
+-        ultima <= base || filas.desde >= alto) return {};
++  // A true result proves the entire destination outside recorte is still correct.
++  // An empty proven rectangle means all writes landed below the sampled footprint.
++  bool Recorte(const FirmaResolve& anterior, FirmaResolve actual, uint32_t alto, FilasResolve& recorte) const {
++    recorte = {};
++    if (!alto || !anterior.serie_origen || actual.serie_origen == actual.serie_destino ||
++        anterior.escritura_origen < base || anterior.escritura_origen >= ultima ||
++        actual.escritura_origen != ultima || filas.hasta <= filas.desde) return false;
+     actual.escritura_origen = anterior.escritura_origen;
+-    if (!(anterior == actual)) return {};
+-    const uint32_t hasta = std::min(filas.hasta, alto);
+-    return filas.desde < hasta && hasta - filas.desde < alto ? FilasResolve{filas.desde, hasta} : FilasResolve{};
++    if (!(anterior == actual)) return false;
++    // The 2x2 shader samples physical rows 2*y and 2*y+1, in both the
++    // ordinary and clamped 7e3 variants. Round outwards in destination space.
++    const uint32_t desde = actual.reducir2x2 ? filas.desde / 2 : filas.desde;
++    const uint32_t fin = actual.reducir2x2 ? filas.hasta / 2 + filas.hasta % 2 : filas.hasta;
++    if (desde >= alto) return true;
++    const uint32_t hasta = std::min(fin, alto);
++    if (!desde && hasta == alto) return false;
++    recorte = {desde, hasta};
++    return true;
+   }
+ };
+ 
+diff --git a/include/rex/x360/destinos.h b/include/rex/x360/destinos.h
+index 1677f2d1..f865e78f 100644
+--- a/include/rex/x360/destinos.h
++++ b/include/rex/x360/destinos.h
+@@ -120,6 +120,7 @@ class DestinosNativos {
+   virtual void PedirVolcado() {}
+   // Optional geometry stage for titles supplying their translated VS/PS varying layout.
+   virtual bool CargarShaderRectangulos(std::span<const uint8_t>) { return false; }
++  virtual bool PrecargarShader(const EntradaShader&, uint32_t, uint32_t) { return false; }
+   virtual void CargarVarianteRectangulos(std::span<const uint8_t>, uint32_t) {}
+   virtual EstadisticasDibujos EstadisticasDeDibujos() const = 0;
+   // Deferred vertex copies finished: before returning the read pointer to the game.
+diff --git a/src/ui/deko3d/cache_dksh.cpp b/src/ui/deko3d/cache_dksh.cpp
+index 8eb21fbc..5e5bbe3c 100644
+--- a/src/ui/deko3d/cache_dksh.cpp
++++ b/src/ui/deko3d/cache_dksh.cpp
+@@ -5,6 +5,7 @@
+ #include <rex/ui/deko3d/glsl.h>
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ // The same xxHash setup as nfsmw_shader_library.cpp (reads through memcpy: see the note there).
+ #if defined(XXH_IMPLEM_13a8737387)
+@@ -170,7 +171,7 @@ bool CacheDksh::CargarIndice(const std::filesystem::path& ruta, std::string& mot
+   return true;
+ }
+ 
+-const std::vector<uint8_t>* CacheDksh::Buscar(const Clave& clave) const {
++const std::vector<uint8_t>* CacheDksh::Buscar(const Clave& clave, Lectura* lectura) const {
+   std::lock_guard<std::mutex> lock(mutex_);
+   if (const auto it = entradas_.find(clave); it != entradas_.end()) {
+     return &it->second;
+@@ -181,10 +182,16 @@ const std::vector<uint8_t>* CacheDksh::Buscar(const Clave& clave) const {
+     return nullptr;
+   }
+   std::vector<uint8_t> dksh(it->bytes);
+-  if (std::fseek(archivo_, long(it->posicion), SEEK_SET) != 0 ||
+-      std::fread(dksh.data(), 1, dksh.size(), archivo_) != dksh.size()) {
+-    return nullptr;
++  using Reloj = std::chrono::steady_clock;
++  const auto inicio = lectura ? Reloj::now() : Reloj::time_point{};
++  const bool posicionado = std::fseek(archivo_, long(it->posicion), SEEK_SET) == 0;
++  const size_t bytes = posicionado ? std::fread(dksh.data(), 1, dksh.size(), archivo_) : 0;
++  if (lectura) {
++    lectura->ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Reloj::now() - inicio).count();
++    lectura->bytes += bytes;
++    ++lectura->veces;
+   }
++  if (!posicionado || bytes != dksh.size()) return nullptr;
+   return &entradas_.emplace(clave, std::move(dksh)).first->second;
+ }
+ 
+diff --git a/src/ui/deko3d/glsl.cpp b/src/ui/deko3d/glsl.cpp
+index 9823efee..d87dc708 100644
+--- a/src/ui/deko3d/glsl.cpp
++++ b/src/ui/deko3d/glsl.cpp
+@@ -189,7 +189,8 @@ uint32_t MascaraEspecializacion(std::span<const uint32_t> espirv) {
+   return desconocido ? kTodo : mascara;
+ }
+ 
+-GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, uint32_t salidas) {
++static GlslDeko Traducir(std::span<const uint32_t> espirv, uint32_t especializacion, uint32_t salidas,
++                         bool solo_entradas) {
+   GlslDeko r;
+   try {
+     spirv_cross::CompilerGLSL compilador(espirv.data(), espirv.size());
+@@ -251,6 +252,7 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion,
+         }
+       }
+     }
++    if (solo_entradas) return r;
+     for (const spirv_cross::Resource& ubo : compilador.get_shader_resources(usados).uniform_buffers) {
+       const uint32_t enlace = compilador.get_decoration(ubo.id, spv::DecorationBinding);
+       if (enlace >= kMaxUbos) {
+@@ -293,4 +295,12 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion,
+   return r;
+ }
+ 
++GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion, uint32_t salidas) {
++  return Traducir(espirv, especializacion, salidas, false);
++}
++
++uint32_t InterpoladoresDePs(std::span<const uint32_t> espirv) {
++  return Traducir(espirv, 0, ~0u, true).interpoladores;
++}
++
+ }  // namespace rex::deko3d
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index d49209a8..782828c4 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include <rex/ui/deko3d/compilador.h>
+ #include <rex/ui/deko3d/presentador.h>
++#include <rex/x360/deko/perfil_copia.h>
+ #include <rex/x360/deko/render.h>
+ 
+ REXCVAR_DECLARE(bool, nfsmw_dk_tiles_en_pantalla);
+@@ -754,6 +755,8 @@ void RenderDk::CerrarTrabajo() {
+   const uint64_t inicio_envio = perfil_base_valida_ ? deko::AhoraNs() : 0;
+   nucleo_.TerminarTrabajo();
+   if (inicio_envio) perfil_ns_envio_ += deko::AhoraNs() - inicio_envio;
++  limites_perfil_[trabajo_ % limites_perfil_.size()] = {trabajo_, 0, 0, inicio_envio};
++  if (perfilando_) perfil_trabajo_ = trabajo_;
+ }
+ 
+ void RenderDk::MarcarGpu(uint32_t categoria) {
+@@ -761,7 +764,7 @@ void RenderDk::MarcarGpu(uint32_t categoria) {
+     return;
+   }
+   if (categoria != kGpuCopias) {
+-    CerrarPerfilCopia();
++    DescartarPerfilCopia();  // a slot rollover interrupted a multi-draw transfer
+   }
+   std::vector<uint8_t>& m = marcas_[trabajo_ % kRanuras];
+   // The same category goes on; past the limit the last segment absorbs the rest (the end always fits).
+@@ -778,12 +781,13 @@ void RenderDk::PerfilCopia(const char* tipo, const ImagenDk* origen, const Image
+   if (!perfilando_ || !nucleo_.TrabajoAbierto()) {
+     return;
+   }
+-  CerrarPerfilCopia();
++  DescartarPerfilCopia();
+   if (perfil_copias_.size() >= kCopiasPerfil) {
+     return;
+   }
+-  const DkGpuAddr marca = perfil_gpu_ + DkGpuAddr(kMarcasPerfil + perfil_copias_.size()) * 32;
+-  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_Timestamp, marca);
++  const DkGpuAddr marca = perfil_gpu_ + kMarcasPerfil * 32 + perfil_copias_.size() * kBytesCopiaPerfil;
++  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_TimestampPipelineTop, marca);
++  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_Timestamp, marca + 16);
+   CopiaPerfil c{tipo, ancho, alto};
+   c.origen_y = origen_y;
+   c.destino_y = destino_y;
+@@ -807,18 +811,33 @@ void RenderDk::PerfilCopia(const char* tipo, const ImagenDk* origen, const Image
+   perfil_trabajo_ = trabajo_;
+ }
+ 
+-void RenderDk::CerrarPerfilCopia() {
+-  if (!perfil_copia_abierta_) {
+-    return;
+-  }
++void RenderDk::DescartarPerfilCopia() {
++  if (!perfil_copia_abierta_) return;
+   perfil_copia_abierta_ = false;
+-  if (!nucleo_.TrabajoAbierto()) {
+-    perfil_copias_.pop_back();  // its end is not in this work
++  perfil_copias_.pop_back();
++}
++
++void RenderDk::PerfilTrasBarrera() {
++  if (!perfil_copia_abierta_) return;
++  auto& c = perfil_copias_.back();
++  c.barreras_fin = barreras_ + barreras_fragmentos_;
++  c.tras_barrera = true;
++  const auto marca = perfil_gpu_ + kMarcasPerfil * 32 + (perfil_copias_.size() - 1) * kBytesCopiaPerfil;
++  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_Timestamp, marca + 32);
++}
++
++void RenderDk::CerrarPerfilCopia(bool esperar_transferencia) {
++  if (!perfil_copia_abierta_) return;
++  if (!perfil_copias_.back().tras_barrera || !nucleo_.TrabajoAbierto()) {
++    DescartarPerfilCopia();
+     return;
+   }
+-  const DkGpuAddr marca = perfil_gpu_ + DkGpuAddr(kMarcasPerfil + perfil_copias_.size() - 1) * 32;
+-  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_Timestamp, marca + 16);
+-  perfil_copias_.back().barreras_fin = barreras_ + barreras_fragmentos_;
++  // Timestamp reports run on the 3D engine. Only sampled DMA/blits need this completion
++  // probe; an image-to-buffer readback following the resolve is a separate operation.
++  if (esperar_transferencia) dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Full, 0);
++  const auto marca = perfil_gpu_ + kMarcasPerfil * 32 + (perfil_copias_.size() - 1) * kBytesCopiaPerfil;
++  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_Timestamp, marca + 48);
++  perfil_copia_abierta_ = false;
+ }
+ 
+ void RenderDk::LeerMarcasGpu(uint32_t ranura) {
+@@ -853,6 +872,14 @@ void RenderDk::LeerMarcasGpu(uint32_t ranura) {
+       gpu_categorias_ns_[kGpuHuecoEntreTrabajos] += uint64_t(hueco);
+     }
+   }
++  if (trabajo_ > kRanuras) {
++    const uint64_t terminado = trabajo_ - kRanuras;
++    auto& limites = limites_perfil_[terminado % limites_perfil_.size()];
++    if (limites.id == terminado) {
++      limites.inicio_gpu = inicio;
++      limites.fin_gpu = previa;
++    }
++  }
+   marca_fin_previa_ = previa;
+   m.clear();
+ }
+@@ -966,7 +993,15 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   MarcarGpu(kGpuCopias);
+   PerfilCopia(z ? "3D profundidad" : modos_signo ? "3D con signo" : "3D color", &origen, &destino, ancho, alto, y0, dy);
+   if (transferencia_sin_barrera_) {
+-    BarreraTransferencia();  // a copy engine transfer wrote what this reads (or reads what this writes)
++    // A Full barrier already orders the transfer. Include the pending depth metadata
++    // invalidation here when this copy binds depth, avoiding a second Fragments barrier.
++    const bool zcull = z && invalidar_zcull_;
++    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | (zcull ? DkInvalidateFlags_Zcull : 0u));
++    ++barreras_;
++    if (zcull) {
++      invalidar_zcull_ = false;
++      ++barreras_z_fusionadas_;
++    }
+     transferencia_sin_barrera_ = false;
+     copia3d_pendiente_ = false;
+     copias3d_escritas_.clear();
+@@ -990,6 +1025,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+     copias3d_escritas_.clear();
+     copias3d_leidas_.clear();
+   }
++  PerfilTrasBarrera();
+   DkImageView vista;
+   dkImageViewDefaults(&vista, &destino.imagen);
+   if (z) {
+@@ -1036,6 +1072,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   if (!directa) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++  CerrarPerfilCopia();
+   destino.escrituras_resolve.Anotar(++destino.escritura_color, dy, dy + alto);
+   ++copias_3d_;
+   copias_directas_ += directa;
+@@ -1932,9 +1969,10 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         bool escalada_3d = false;
+         const auto actual = firma();
+         const auto& anterior = resuelta->ultima_copia;
+-        const bool repetir = cacheable && anterior == actual;
+-        const FilasResolve recorte = cacheable && !repetir ? fuente.escrituras_resolve.Recorte(anterior, actual, alto)
+-                                                            : FilasResolve{};
++        FilasResolve recorte;
++        const bool filas_probadas = cacheable && fuente.escrituras_resolve.Recorte(anterior, actual, alto, recorte);
++        const bool sin_solape = filas_probadas && !recorte.hasta;
++        const bool repetir = cacheable && (anterior == actual || sin_solape);
+         if (cacheable && anterior.serie_origen == actual.serie_origen && anterior.serie_destino == actual.serie_destino &&
+             anterior.escritura_origen != actual.escritura_origen) {
+           ++parejas_resolve_escritas_;
+@@ -1951,6 +1989,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         if (repetir) {
+           escalada_3d = true;
+           ++resolves_reusados_;
++          resolves_filas_fuera_ += sin_solape;
+         } else if (encoger || (se_lee && escala_exp == 1.0f && !sanear_f14) ||
+             !(escalada_3d = Copiar3D(fuente, uint32_t(x0), uint32_t(y0), ancho, alto,
+                                      resuelta->imagen, dx, dy, nullptr,
+@@ -1965,6 +2004,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+           PerfilCopia(encoger ? "motor de copias encogida" : "motor de copias", destino_render, &resuelta->imagen,
+                       ancho, alto);
+           AntesDeTransferir();
++          PerfilTrasBarrera();
+           if (encoger) {
+             const DkImageRect a = {uint32_t(x0), uint32_t(y0), 0, pedido_ancho, pedido_alto, 1};
+             const DkImageRect b = {dx, dy, 0, cabe_ancho, cabe_alto, 1};
+@@ -1974,6 +2014,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+             const DkImageRect b = {dx, dy, 0, ancho, alto, 1};
+             dkCmdBufCopyImage(cmd, &origen_vista, &a, &destino_vista, &b, 0);
+           }
++          CerrarPerfilCopia(true);
+         }
+         resuelta->ultima_escritura = ++secuencia_resueltas_;
+         ++resuelta->imagen.version;
+@@ -2222,10 +2263,12 @@ void RenderDk::MaterializarFrontal() {
+     MarcarGpu(kGpuCopias);
+     PerfilCopia("frontal, motor de copias", frontal_.destino, &destino, frontal_.ancho, frontal_.alto);
+     AntesDeTransferir();
++    PerfilTrasBarrera();
+     const DkImageView origen_vista = VistaCompleta(frontal_.destino->imagen);
+     const DkImageView destino_vista = VistaCompleta(destino.imagen);
+     const DkImageRect rect = {0, 0, 0, frontal_.ancho, frontal_.alto, 1};
+     dkCmdBufCopyImage(nucleo_.comandos(), &origen_vista, &rect, &destino_vista, &rect, 0);
++    CerrarPerfilCopia(true);
+   }
+ }
+ 
+@@ -2330,10 +2373,12 @@ void RenderDk::RestaurarContenido(ImagenDk& destino, bool para_resolver) {
+     MarcarGpu(kGpuCopias);
+     PerfilCopia("restaurar, motor de copias", &it->second.imagen, &destino, destino.ancho, filas);
+     AntesDeTransferir();
++    PerfilTrasBarrera();
+     const DkImageView origen_vista = VistaCompleta(it->second.imagen.imagen);
+     const DkImageView destino_vista = VistaCompleta(destino.imagen);
+     const DkImageRect rect = {0, 0, 0, destino.ancho, filas, 1};
+     dkCmdBufCopyImage(nucleo_.comandos(), &origen_vista, &rect, &destino_vista, &rect, 0);
++    CerrarPerfilCopia(true);
+   }
+   borrado_previo_.erase(destino.serie);
+   invalidar_zcull_ |= destino.profundidad;
+@@ -2520,11 +2565,13 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+     MarcarGpu(kGpuCopias);
+     PerfilCopia("profundidad, motor de copias", profundidad, &resuelta->imagen, ancho, alto);
+     AntesDeTransferir();
++    PerfilTrasBarrera();
+     const DkImageView origen_vista = VistaCompleta(profundidad->imagen);
+     const DkImageView destino_vista = VistaCompleta(resuelta->imagen.imagen);
+     const DkImageRect a = {uint32_t(x0), uint32_t(y0), 0, ancho, alto, 1};
+     const DkImageRect b = {dx, dy, 0, ancho, alto, 1};
+     dkCmdBufCopyImage(nucleo_.comandos(), &origen_vista, &a, &destino_vista, &b, 0);
++    CerrarPerfilCopia(true);
+   }
+   resuelta->ultima_escritura = ++secuencia_resueltas_;
+   ++resuelta->imagen.version;
+@@ -2771,8 +2818,11 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+   const DkImageRect rect = {dx, dy, 0, ancho, alto, 1};
+   const DkCopyBuf destino = {lectura_gpu_ + offset, ancho * 4, ancho * 4 * alto};
+   // A transfer like the resolve: the copy engine runs them in order, and CerrarTrabajo waits for it before the fence.
++  if (perfilando_) PerfilCopia("lectura a memoria", &imagen, nullptr, ancho, alto, dy);
+   AntesDeTransferir(false);
++  PerfilTrasBarrera();
+   dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &destino, 0);
++  CerrarPerfilCopia(true);
+   l.pendientes.push_back({offset, reg.rb_copy_dest_base, x0, y0, ancho, alto, reg.rb_copy_dest_pitch & 0x3FFF,
+                           (reg.rb_copy_dest_pitch >> 16) & 0x3FFF, reg.rb_copy_dest_info});
+   if (lecturas_hechas_++ == 0) {
+@@ -3503,6 +3553,8 @@ void RenderDk::InformePeriodico() {
+                "destino escrito o cambiado {}, transferencia o trabajo {}, conversion {}",
+                resolve_motivos_[0], resolve_motivos_[1], resolve_motivos_[2], resolve_motivos_[3],
+                resolve_motivos_[4], resolve_motivos_[5]);
++  X360_INFORME("[deko3d] barreras ZCULL de copia fusionadas (total): {}; resolves reusados con escrituras fuera "
++               "del rectangulo: {}", barreras_z_fusionadas_, resolves_filas_fuera_);
+   X360_INFORME("[deko3d] resolves parciales (total): {} copias, {} pixeles copiados, {} pixeles ahorrados; "
+                "{} pares con origen modificado, {} en el mismo trabajo y epoch",
+                resolves_parciales_, pixeles_parciales_, pixeles_resolve_ahorrados_,
+@@ -3563,7 +3615,7 @@ void RenderDk::InformePeriodico() {
+ RenderDk::ContadoresPerfil RenderDk::ContadoresDelPerfil() const {
+   const auto io = rex::filesystem::LeerEstadisticasVentana();
+   return {ns_etapas_, nucleo_.NsEsperandoValla(), perfil_ns_envio_, texturas_subidas_, bytes_subidos_,
+-          io.directas, io.rellenos, dibujados_};
++          io.directas, io.rellenos, dibujados_, perfil_detalle_, perfil_lectura_dksh_};
+ }
+ 
+ void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
+@@ -3573,7 +3625,7 @@ void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
+   perfil_dibujos_escena_ = 0;
+   if (!perfil_bloque_) {
+     if (umbral <= 0 && periodo <= 0) return;
+-    perfil_bloque_ = nucleo_.CrearBloqueLectura((kMarcasPerfil + kCopiasPerfil) * 32, "perfil de la GPU por dibujo");
++    perfil_bloque_ = nucleo_.CrearBloqueLectura(kBytesPerfil, "perfil de la GPU por dibujo");
+     perfil_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(perfil_bloque_));
+     perfil_gpu_ = dkMemBlockGetGpuAddr(perfil_bloque_);
+     perfil_marcas_.reserve(kMarcasPerfil);
+@@ -3593,18 +3645,22 @@ void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
+     f.cpu.directas -= perfil_base_.directas;
+     f.cpu.rellenos -= perfil_base_.rellenos;
+     f.cpu.dibujos -= perfil_base_.dibujos;
++    for (size_t i = 0; i < fin.detalle.size(); ++i) f.cpu.detalle[i] -= perfil_base_.detalle[i];
++    f.cpu.dksh.ns -= perfil_base_.dksh.ns;
++    f.cpu.dksh.bytes -= perfil_base_.dksh.bytes;
++    f.cpu.dksh.veces -= perfil_base_.dksh.veces;
+     perfil_base_ = fin;
+     if (perfilando_) perfil_medido_ = f;
+   }
+   perfil_base_valida_ = umbral > 0;
+   if (perfilando_) {
+     perfilando_ = false;
+-    CerrarPerfilCopia();
++    DescartarPerfilCopia();
+     perfil_pendiente_ = true;
+   }
+   if (perfil_pendiente_) {
+     const bool sin_marcas = perfil_marcas_.empty() && perfil_copias_.empty();
+-    if (sin_marcas || (!(nucleo_.TrabajoAbierto() && perfil_trabajo_ == trabajo_) &&
++    if ((sin_marcas && perfil_trabajo_ < primer_trabajo_perfil_) || (!(nucleo_.TrabajoAbierto() && perfil_trabajo_ == trabajo_) &&
+                        nucleo_.TrabajoTerminado(perfil_trabajo_))) {
+       InformeDelPerfil();
+       perfil_pendiente_ = false;
+@@ -3621,6 +3677,8 @@ void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
+   if (!perfil_base_valida_) perfil_base_ = ContadoresDelPerfil();
+   perfil_base_valida_ = true;
+   if (periodico) perfil_ns_ = ahora;
++  primer_trabajo_perfil_ = trabajo_ + 1;
++  perfil_trabajo_ = trabajo_;
+   perfil_muestra_ = muestra;
+   perfil_fotograma_ = fotograma_;
+   perfil_marcas_.clear();
+@@ -3639,14 +3697,23 @@ void RenderDk::InformeDelPerfil() {
+                 f.id, motivo, f.intervalo / 1e6, c.dibujos, f.escena, c.etapas[0] / 1e6, c.etapas[1] / 1e6,
+                 c.etapas[2] / 1e6, c.etapas[3] / 1e6, c.etapas[4] / 1e6, c.etapas[5] / 1e6,
+                 c.espera / 1e6, c.envio / 1e6, c.subidas, c.bytes, c.directas, c.rellenos);
++    const auto& d = c.detalle;
++    REXLOG_INFO("[deko3d] perfil CPU detalle fotograma {}: rangos geometria {:.2f} ms; estado: preparar pase {:.2f}, "
++                "resolver shaders {:.2f}, aplicar y enlazar estado {:.2f} ms; dentro de shaders: metadatos {:.2f}, "
++                "buscar DKSH {:.2f} (de ello SD {:.2f} ms, {} lecturas, {} B), crear shader {:.2f} ms; "
++                "dentro de texturas: conversion para subida {:.2f}, copiar al anillo y grabar subida {:.2f} ms",
++                f.id, d[kGeomPerfil] / 1e6, d[kPasePerfil] / 1e6, d[kShaderPerfil] / 1e6, d[kEstadoFijoPerfil] / 1e6,
++                d[kInfoPerfil] / 1e6, d[kBuscaPerfil] / 1e6, c.dksh.ns / 1e6, c.dksh.veces, c.dksh.bytes,
++                d[kCreacionPerfil] / 1e6, d[kTexturaCpuPerfil] / 1e6, d[kTexturaSubidaPerfil] / 1e6);
+   };
+   if (perfil_muestra_ == DetectorPerfilLento::Muestra::Primera) {
+     for (const auto& f : perfil_desencadenantes_) cpu(f, "disparo sin instrumentar");
+   }
++  InformeIntervalosDelPerfil();
+   cpu(perfil_medido_, perfil_muestra_ == DetectorPerfilLento::Muestra::Primera ? "lento 1" :
+                       perfil_muestra_ == DetectorPerfilLento::Muestra::Segunda ? "lento 2" : "periodico");
+   if (perfil_marcas_.empty() && perfil_copias_.empty()) return;
+-  dkMemBlockFlushCpuCache(perfil_bloque_, 0, (kMarcasPerfil + kCopiasPerfil) * 32);
++  dkMemBlockFlushCpuCache(perfil_bloque_, 0, kBytesPerfil);
+   static constexpr const char* kCategorias[kGpuCategorias] = {"otros",   "sombras", "escena",  "reflejo",
+                                                               "320",     "menores", "copias",  "borrados",
+                                                               "escena sin Z", "hueco"};
+@@ -3772,57 +3839,102 @@ void RenderDk::InformeDelPerfil() {
+   InformeCopiasDelPerfil();
+ }
+ 
+-void RenderDk::InformeCopiasDelPerfil() {
+-  if (perfil_copias_.empty()) {
+-    return;
+-  }
+-  // Each copy, from its start to what came next (its barrier, the copy, the pipeline drain before the next work).
+-  auto ms_de = [&](size_t j) {
+-    const uint8_t* p = perfil_cpu_ + (kMarcasPerfil + j) * 32;
+-    uint64_t t0 = 0, t1 = 0;
+-    std::memcpy(&t0, p + 8, sizeof(t0));
+-    std::memcpy(&t1, p + 24, sizeof(t1));
+-    return t1 >= t0 ? double(t1 - t0) * deko::kNsPorUnidadGpu / 1e6 : 0.0;
++void RenderDk::InformeIntervalosDelPerfil() const {
++  if (!primer_trabajo_perfil_ || perfil_trabajo_ < primer_trabajo_perfil_) return;
++  // Older slots have been fenced and archived by LeerMarcasGpu. The last work of the
++  // sample has passed its fence before this report, so its live slot is readable too.
++  auto limites = [&](uint64_t id) {
++    auto l = limites_perfil_[id % limites_perfil_.size()];
++    if (!id || l.id != id) return LimitesTrabajoPerfil{};
++    if (!l.fin_gpu && trabajo_ - id < kRanuras) {
++      const auto ranura = id % kRanuras;
++      const auto& marcas = marcas_[ranura];
++      if (marcas.size() >= 2 && marcas.back() == kGpuFin) {
++        const auto* p = nucleo_.ConsultasCpu() + ranura * kMarcasPorRanura * 16 + 8;
++        std::memcpy(&l.inicio_gpu, p, sizeof(l.inicio_gpu));
++        std::memcpy(&l.fin_gpu, p + (marcas.size() - 1) * 16, sizeof(l.fin_gpu));
++      }
++    }
++    return l;
+   };
++  uint64_t pares = 0, cpu_pares = 0, gpu_ticks = 0, gpu_max = 0, cpu_max = 0;
++  auto previa = limites(primer_trabajo_perfil_ - 1);
++  for (uint64_t id = primer_trabajo_perfil_; id <= perfil_trabajo_; ++id) {
++    const auto actual = limites(id);
++    if (previa.fin_gpu && actual.inicio_gpu >= previa.fin_gpu) {
++      const uint64_t delta = actual.inicio_gpu - previa.fin_gpu;
++      gpu_ticks += delta;
++      gpu_max = std::max(gpu_max, delta);
++      ++pares;
++    }
++    if (previa.envio_cpu && actual.envio_cpu >= previa.envio_cpu) {
++      cpu_max = std::max(cpu_max, actual.envio_cpu - previa.envio_cpu);
++      ++cpu_pares;
++    }
++    previa = actual;
++  }
++  REXLOG_INFO("[deko3d] perfil cola fotograma {}: GPU entre trabajos {:.3f} ms total, {:.3f} ms max ({} de {} "
++              "intervalos); CPU entre envios finales {:.3f} ms max ({} intervalos); el hueco GPU incluye las "
++              "listas previas y el presentador",
++              perfil_fotograma_, double(gpu_ticks) * deko::kNsPorUnidadGpu / 1e6,
++              double(gpu_max) * deko::kNsPorUnidadGpu / 1e6, pares, perfil_trabajo_ - primer_trabajo_perfil_ + 1,
++              double(cpu_max) / 1e6, cpu_pares);
++}
++
++void RenderDk::InformeCopiasDelPerfil() {
++  if (perfil_copias_.empty()) return;
+   struct Grupo {
+-    double ms = 0, ms_barrera = 0;
++    double ms = 0, barrera = 0;
+     uint32_t veces = 0, con_barrera = 0;
+     uint64_t pixeles = 0;
+   };
++  struct Muestra {
++    size_t indice;
++    TiemposCopia ms;
++    double intervalo;
++  };
+   std::map<std::string, Grupo> grupos;
+-  std::vector<std::pair<double, size_t>> lista;
+-  double total = 0;
++  std::vector<Muestra> lista;
++  double operaciones = 0, barreras = 0;
+   for (size_t j = 0; j < perfil_copias_.size(); ++j) {
+     const CopiaPerfil& c = perfil_copias_[j];
+-    const double ms = ms_de(j);
+-    const bool barrera = c.barreras_fin != c.barreras;
+-    total += ms;
++    const uint8_t* p = perfil_cpu_ + kMarcasPerfil * 32 + j * kBytesCopiaPerfil;
++    TiemposCopia ms;
++    if (!LeerTiemposCopia(p, deko::kNsPorUnidadGpu / 1e6, ms)) continue;
++    // Without a dependency barrier, the two adjacent ROP markers measure the probe itself.
++    const bool con_barrera = c.barreras_fin != c.barreras;
++    const double espera = con_barrera ? ms.barrera : 0.0;
++    operaciones += ms.operacion;
++    barreras += espera;
+     Grupo& g = grupos[c.tipo];
+-    g.ms += ms;
+     ++g.veces;
++    g.ms += ms.operacion;
++    g.barrera += espera;
++    g.con_barrera += con_barrera;
+     g.pixeles += uint64_t(c.ancho) * c.alto;
+-    if (barrera) {
+-      g.ms_barrera += ms;
+-      ++g.con_barrera;
+-    }
+-    lista.emplace_back(ms, j);
++    lista.push_back({j, ms, ms.previo + ms.barrera + ms.operacion});
+   }
+   std::string texto;
+   for (const auto& [tipo, g] : grupos) {
+-    texto += fmt::format("; {}: {} ({} con barrera) {:.2f} ms, {:.2f} Mpix", tipo, g.veces, g.con_barrera, g.ms,
+-                         double(g.pixeles) / 1e6);
++    texto += fmt::format("; {}: {} ({:.2f} ms operacion, {} barreras {:.2f} ms), {:.2f} Mpix",
++                         tipo, g.veces, g.ms, g.con_barrera, g.barrera, double(g.pixeles) / 1e6);
+   }
+-  REXLOG_INFO("[deko3d] perfil GPU: {} copias del fotograma {} en {:.2f} ms{}", perfil_copias_.size(),
+-              perfil_fotograma_, total, texto);
+-  std::sort(lista.begin(), lista.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++  REXLOG_INFO("[deko3d] perfil GPU: {} de {} copias/lecturas del fotograma {}: operaciones {:.3f} ms, barreras "
++              "previas {:.3f} ms (DMA incluye sincronizacion de medida){}", lista.size(), perfil_copias_.size(),
++              perfil_fotograma_, operaciones, barreras, texto);
++  std::sort(lista.begin(), lista.end(), [](const Muestra& a, const Muestra& b) { return a.intervalo > b.intervalo; });
+   for (size_t k = 0; k < std::min<size_t>(lista.size(), 24); ++k) {
+-    const size_t j = lista[k].second;
+-    const CopiaPerfil& c = perfil_copias_[j];
+-    REXLOG_INFO("[deko3d] perfil GPU: copia {} ({:.3f} ms{}): {} {}x{}, de {}x{} msaa {} formato {} a {}x{} msaa {} "
+-                "formato {}, imagen {} fila {} -> imagen {} fila {}",
+-                j, lista[k].first, c.barreras_fin != c.barreras ? ", con barrera" : "", c.tipo, c.ancho, c.alto,
+-                c.origen_ancho, c.origen_alto, c.origen_msaa, c.origen_formato, c.destino_ancho, c.destino_alto,
+-                c.destino_msaa, c.destino_formato, c.origen_serie, int32_t(c.origen_y), c.destino_serie, int32_t(c.destino_y));
++    const auto& m = lista[k];
++    const CopiaPerfil& c = perfil_copias_[m.indice];
++    const bool con_barrera = c.barreras_fin != c.barreras;
++    REXLOG_INFO("[deko3d] perfil GPU: copia {}: {} {}x{}, imagen {} fila {} -> imagen {} fila {}; "
++                "de {}x{} msaa {} formato {} a {}x{} msaa {} formato {}; pipeline previo {:.3f} ms, barrera {:.3f} "
++                "ms ({}), operacion {:.3f} ms",
++                m.indice, c.tipo, c.ancho, c.alto, c.origen_serie, int32_t(c.origen_y), c.destino_serie,
++                int32_t(c.destino_y), c.origen_ancho, c.origen_alto, c.origen_msaa, c.origen_formato,
++                c.destino_ancho, c.destino_alto, c.destino_msaa, c.destino_formato, m.ms.previo,
++                con_barrera ? m.ms.barrera : 0.0,
++                c.barreras_fin - c.barreras, m.ms.operacion);
+   }
+ }
+ 
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 00b517ae..27303a26 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1108,6 +1108,8 @@ void RenderDk::CerrarFotogramaDeLaGuardiaDelCielo() {
+ 
+ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
+   InfoShader& info = info_shaders_[&entrada];
++  if (info.huella && (entrada.vertices || info.interpoladores_listos)) return info;
++  const uint64_t inicio = RelojDetallePerfil();
+   if (!info.huella) {
+     const auto& espirv = entrada.spirv;
+     info.huella = deko::HuellaSpirv(espirv);
+@@ -1115,12 +1117,19 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
+   }
+   if (!entrada.vertices && !info.interpoladores_listos) {
+     // What the pixel shader reads: the vertex shader variant (the PC tool does the same, nfsmw_dksh.cpp).
+-    info.interpoladores = deko::SpirvAGlsl(entrada.spirv, 0).interpoladores;
++    info.interpoladores = deko::InterpoladoresDePs(entrada.spirv);
+     info.interpoladores_listos = true;
+   }
++  if (inicio) perfil_detalle_[kInfoPerfil] += RelojDetallePerfil() - inicio;
+   return info;
+ }
+ 
++bool RenderDk::PrecargarShader(const EntradaShader& entrada, uint32_t especializacion, uint32_t variante) {
++  // Keep the reflection and DKSH in CPU memory. GPU code space is finite and only actual draws claim it.
++  const InfoShader& info = InfoDe(entrada);
++  return cache_.Buscar({info.huella, especializacion & info.mascara, variante}) != nullptr;
++}
++
+ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especializacion, uint32_t salidas,
+                                    uint32_t variante_ps) {
+   InfoShader& info = InfoDe(entrada);
+@@ -1144,6 +1153,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   std::snprintf(nombre, sizeof(nombre), "%s n%u %08X %08X", entrada.vertices ? "VS" : "PS", entrada.numero, espec,
+                 variante);
+   auto cargar = [&](const std::vector<uint8_t>& dksh) -> const DkShader* {
++    const uint64_t inicio = RelojDetallePerfil();
+     auto shader = std::make_unique<DkShader>();
+     if (!nucleo_.CargarShader(*shader, dksh, nombre)) {
+       shader.reset();
+@@ -1188,15 +1198,22 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+       datos_shaders_[puntero] = datos;
+     }
+     cargados_.emplace(clave, std::move(shader));
++    if (inicio) perfil_detalle_[kCreacionPerfil] += RelojDetallePerfil() - inicio;
+     return puntero;
+   };
+-  if (const std::vector<uint8_t>* dksh = cache_.Buscar(clave_cache)) {
++  auto buscar = [&](const deko::CacheDksh::Clave& c) {
++    const uint64_t inicio = RelojDetallePerfil();
++    const auto* dksh = cache_.Buscar(c, inicio ? &perfil_lectura_dksh_ : nullptr);
++    if (inicio) perfil_detalle_[kBuscaPerfil] += RelojDetallePerfil() - inicio;
++    return dksh;
++  };
++  if (const std::vector<uint8_t>* dksh = buscar(clave_cache)) {
+     ++aciertos_cache_;
+     return cargar(*dksh);
+   }
+   static const bool en_fondo = REXCVAR_GET(nfsmw_dk_compilar_en_fondo);
+   if (entrada.vertices && variante != kTodasLasSalidas && en_fondo &&
+-      cache_.Buscar({info.huella, espec, kTodasLasSalidas})) {
++      buscar({info.huella, espec, kTodasLasSalidas})) {
+     // The variant with every interpolator draws the same (the pixel shader ignores the rest) while the exact one
+     // compiles on the worker; it is not remembered here, so the next draw looks in the cache again.
+     const uint64_t h = XXH3_64bits(&clave_cache, sizeof(clave_cache));
+@@ -1553,6 +1570,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   const bool con_sesgo = sesgo[0] != 0.0f || sesgo[1] != 0.0f;
+ 
+   // --- Vertex range and indices
++  const uint64_t inicio_geometria = RelojDetallePerfil();
+   uint32_t vmin = UINT32_MAX;
+   uint32_t vmax = 0;
+   bool con_indices = false;
+@@ -1659,6 +1677,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+                    uint32_t(necesarios)};
+     bytes_vertices += (uint32_t(necesarios) + 15) & ~15u;
+   }
++  if (inicio_geometria) perfil_detalle_[kGeomPerfil] += RelojDetallePerfil() - inicio_geometria;
+   // 0317: the tonemap quad's own vertex binding at draw time. The spikes and the quad's noise survived every
+   // shader/container fix, so the suspect left is the vertex DATA binding: what the six fetch words of each vertex
+   // stream's fetch constant hold at the draw (the two of its own stream and the whole block they live in) and what
+@@ -2373,6 +2392,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   AntesDe3D();  // a transfer recorded since the pass began (a cubemap's faces) is finished first
+ 
+   // --- Shaders
++  const uint64_t inicio_shaders = RelojDetallePerfil();
++  if (inicio_shaders) perfil_detalle_[kPasePerfil] += inicio_shaders - (marca_etapa - espera_etapa);
+   const DkShader* vs = ShaderDe(*p.vs, especializacion | (entrada->entrada_directa ? 1u << 20 : 0u),
+                                 REXCVAR_GET(nfsmw_dk_todas_las_salidas) ? kTodasLasSalidas
+                                 : ps                                    ? InfoDe(*ps).interpoladores
+@@ -2410,6 +2431,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       { if (diag) REXLOG_INFO("[diag-ps] {:016X} sale: VS enorme", p.ps->huella_contenedor); return true; }
+     }
+   }
++  const uint64_t inicio_estado_fijo = RelojDetallePerfil();
++  if (inicio_shaders) perfil_detalle_[kShaderPerfil] += inicio_estado_fijo - inicio_shaders;
+   nucleo_.InvalidarCodigoSiHaceFalta();  // code copied in the middle of a frame (rex/ui/deko3d/nucleo.h)
+   const DkShader* gs = tipo == 8 ? &gs_rectangulos_ : nullptr;
+   if (gs && REXCVAR_GET(x360_rectangulos_compactos)) {
+@@ -2634,6 +2657,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+ 
+   // --- Uploads: vertices, indices and constants (the space was checked above: this slot)
+   cortar_etapa(2);
++  if (inicio_estado_fijo) perfil_detalle_[kEstadoFijoPerfil] += (marca_etapa - espera_etapa) - inicio_estado_fijo;
+   std::array<DkBufExtents, 16> bufers{};
+   for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
+     const Origen& origen = origenes[b];
+@@ -3189,12 +3213,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+           MarcarGpu(kGpuCopias);
+           PerfilCopia("escena bajo el interfaz", escena_bajo, edram_escena_f3_, escena_bajo->ancho, filas_bajo);
+           AntesDeTransferir();
++          PerfilTrasBarrera();
+           DkImageView vista_escena_bajo{}, vista_f3_bajo{};
+           dkImageViewDefaults(&vista_escena_bajo, &escena_bajo->imagen);
+           dkImageViewDefaults(&vista_f3_bajo, &edram_escena_f3_->imagen);
+           const DkImageRect rect_bajo = {0, 0, 0, escena_bajo->ancho, filas_bajo, 1};
+           dkCmdBufCopyImage(nucleo_.comandos(), &vista_escena_bajo, &rect_bajo, &vista_f3_bajo, &rect_bajo, 0);
+           BarreraTransferencia();
++          CerrarPerfilCopia();
+           transferencia_sin_barrera_ = false;
+           EdramReclamar(*edram_escena_f3_, filas_bajo, nullptr);
+           edram_escena_bajo_fotograma_ = fotograma_;
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index 8d847e20..10df88ea 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -503,12 +503,14 @@ bool RenderDk::EdramSnapshotPost(ImagenDk& imagen, uint32_t filas, const char* o
+   MarcarGpu(kGpuCopias);
+   PerfilCopia("post, motor de copias", &imagen, &edram_posteado_, ancho_post, filas_post);
+   AntesDeTransferir();
++  PerfilTrasBarrera();
+   DkImageView vista_fuente{}, vista_post{};
+   dkImageViewDefaults(&vista_fuente, &imagen.imagen);
+   dkImageViewDefaults(&vista_post, &edram_posteado_.imagen);
+   const DkImageRect rect_post = {0, 0, 0, ancho_post, filas_post, 1};
+   dkCmdBufCopyImage(nucleo_.comandos(), &vista_fuente, &rect_post, &vista_post, &rect_post, 0);
+   BarreraTransferencia();
++  CerrarPerfilCopia();  // already drained by the barrier back
+   transferencia_sin_barrera_ = false;  // the barrier back is emitted above; the next AntesDe3D must not repeat it
+   edram_posteado_valido_ = true;
+   edram_posteado_fotograma_ = fotograma_;
+@@ -627,6 +629,7 @@ void RenderDk::EdramEstencilPendiente(ImagenDk& destino, bool ejecutar) {
+     AsegurarTrabajo();
+     MarcarGpu(kGpuCopias);
+     PerfilCopia("EDRAM stencil aplazado", pe.origen, &destino, pe.ancho, pe.y1 - pe.y0);
++    PerfilTrasBarrera();
+     DkCmdBuf cmd = nucleo_.comandos();
+     // The draws of the pass that wrote depth are ordered before these (the same render target); the source was
+     // made visible to the texture units before its depth draw.
+@@ -680,6 +683,7 @@ void RenderDk::EdramEstencilPendiente(ImagenDk& destino, bool ejecutar) {
+       dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, b.gpu, 256);
+       dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+     }
++    CerrarPerfilCopia();
+     ++edram_estencil_pasadas_;
+     ++estencil_ejecutados_;
+     copia3d_pendiente_ = true;
+@@ -774,11 +778,13 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+     MarcarGpu(kGpuCopias);
+     PerfilCopia("EDRAM z por pixel, motor de copias", &origen, &destino, ancho, y1 - y0);
+     AntesDeTransferir();
++    PerfilTrasBarrera();
+     DkImageView vo, vd;
+     dkImageViewDefaults(&vo, &origen.imagen);
+     dkImageViewDefaults(&vd, &destino.imagen);
+     const DkImageRect rect = {0, y0, 0, ancho, y1 - y0, 1};
+     dkCmdBufCopyImage(nucleo_.comandos(), &vo, &rect, &vd, &rect, 0);
++    CerrarPerfilCopia(true);
+     destino.edram_estencil |= origen.edram_estencil;
+     destino.edram_estencil_bits |= origen.edram_estencil_bits;
+     invalidar_zcull_ = true;
+@@ -838,6 +844,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+     fuerza_barrera_copia_ = false;
+     invalidar_zcull_ = false;
+   }
++  PerfilTrasBarrera();
+   DkImageView vista;
+   dkImageViewDefaults(&vista, &destino.imagen);
+   if (z) {
+@@ -951,6 +958,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+       dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+     }
+   }
++  CerrarPerfilCopia();
+   copia3d_pendiente_ = true;
+   AnotarCopia3D(origen.serie, escritura);
+   trabajo_3d_sin_barrera_ = true;
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 90d737f5..64770fdd 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -1240,6 +1240,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     }
+   }
+   // Every level, layer after layer, untiled and in host byte order.
++  const uint64_t inicio_conversion = RelojDetallePerfil();
+   const ImagenDk& img = textura.imagen;
+   std::array<size_t, 16> desplazamiento_nivel{};
+   std::array<size_t, 16> bytes_capa_nivel{};
+@@ -1323,6 +1324,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   }
+   // To the upload ring (it may move on to the next slot: the copies and the descriptors go with the slot they were
+   // recorded in, and this texture's draws come after).
++  const uint64_t inicio_subida = RelojDetallePerfil();
++  if (inicio_conversion) perfil_detalle_[kTexturaCpuPerfil] += inicio_subida - inicio_conversion;
+   const deko::Subida subida = Reservar(uint32_t(bytes_datos), 256);
+   if (!subida) {
+     Avisar(13, "textura mayor que el anillo de subida");
+@@ -1348,6 +1351,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   textura.siguiente = fotograma_ + 1;
+   ++texturas_subidas_;
+   bytes_subidos_ += bytes_datos;
++  if (inicio_subida) perfil_detalle_[kTexturaSubidaPerfil] += RelojDetallePerfil() - inicio_subida;
+   return listo();
+ }
+ 

@@ -53,6 +53,26 @@ endif()
 # (GCC's default for GNU C++ is -ffp-contract=fast; the generated code gets -ffp-contract=off from the SDK).
 set_source_files_properties(src/mp3_audio_dsp_neon.cpp src/mp3_audio_dsp_mp3.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 rexglue_switch_add_deko3d(mp3)
+# The rectangle stage belongs to the renderer and can be compiled before the game runs.
+find_program(MP3_UAM uam HINTS "${DEVKITPRO}/tools/bin" REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+find_program(MP3_XXD xxd REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+set(rect_source "${CMAKE_CURRENT_SOURCE_DIR}/src/rect_list.geom")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rect_source}")
+file(READ "${rect_source}" rect_template)
+foreach(count IN ITEMS 1 4 8 22)
+    set(name "rect_list_${count}")
+    set(source "${CMAKE_CURRENT_BINARY_DIR}/${name}.geom")
+    set(shader "${CMAKE_CURRENT_BINARY_DIR}/${name}.dksh")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_dksh.h")
+    string(REPLACE "#version 460" "#version 460\n#define RECT_TEXCOORDS ${count}" glsl "${rect_template}")
+    file(GENERATE OUTPUT "${source}" CONTENT "${glsl}")
+    add_custom_command(OUTPUT "${header}" BYPRODUCTS "${shader}"
+        COMMAND "${MP3_UAM}" -s geom -o "${shader}" "${source}"
+        COMMAND "${MP3_XXD}" -i -n "${name}_dksh" "${shader}" "${header}"
+        DEPENDS "${source}" VERBATIM)
+    target_sources(mp3 PRIVATE "${header}")
+endforeach()
+target_include_directories(mp3 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(mp3 PRIVATE MP3_DEKO3D=1)
 target_include_directories(mp3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shaders ${REXSDK_DIR}/thirdparty/xxHash)
 

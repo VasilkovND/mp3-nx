@@ -468,6 +468,10 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
 
     switch (instr.dimension)
     {
+    case TextureDimension::Texture1D:
+        if (instr.opcode == FetchOpcode::TextureFetch)
+            print(", {}_InvTamano.y", constNamePtr);
+        break;
     case TextureDimension::Texture2D:
         // The last argument is 1/size of the slot, so the texture does not have to be queried.
         print(", float2({}, {}), {}_InvTamano", instr.offsetX * 0.5f, instr.offsetY * 0.5f, constNamePtr);

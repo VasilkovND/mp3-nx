@@ -25,21 +25,23 @@ def check(path):
     txt = open(path, errors='replace').read()
     ph = phases(path)
     act, idle = ph['active'], ph['idle']
+    native_front = ('presentation: scene replacement false, under HUD false, at resolve false, '
+                    'UI overlay false, post snapshot false') in txt
     # 1. mp3_085: two-plus plants a frame in gameplay broke the EDRAM cycle whole (2.x installs).
     for w in act:
         if w['installs'] > 1.05:
             fails.append(f"gameplay installs {w['installs']}/frame > 1.0 (the multi-plant collapse of 0340)")
     # 2. mp3_063-066: the empty-snapshot black (installs of zero content sustained).
-    if act and all(w['installs'] == 0.0 for w in act[-3:]):
+    if not native_front and act and all(w['installs'] == 0.0 for w in act[-3:]):
         warns.append("active windows end at 0.0 installs (the empty-content era signature)")
     # 3. The probes: tonemap inputs must be non-zero where they appear (the scene; 0331+).
     probes = re.findall(r'texel tonemap entrada slot 6 base \w+ \(\d+,\d+\): ([0-9A-F. ]+)', txt)
     zero_probes = sum(1 for p in probes if p.strip('0 .') == '')
     if probes and zero_probes == len(probes):
         fails.append("every scene probe reads zero at the tonemap's draw")
-    # 4. mp3_071/072: the dead light skip (counter present but zero while additive draws ran).
-    if 'luz aditiva saltada' not in txt and 'exposicion] fxaa' in txt:
-        warns.append("fxaa draws but no light-skip lines (the dead-arming signature of 0326/0327)")
+    # 0x07060706 is SRC_ALPHA / ONE_MINUS_SRC_ALPHA in both channels.
+    if 'luz aditiva saltada' in txt:
+        fails.append("alpha-blended draws discarded after FXAA")
     # 5. The exp trace: a screen texture scaled by 2^-13 raw (the /8192 copies of 080's era).
     if re.search(r'exp_adjust -13 \(x0\.0001', txt):
         warns.append("a 2^-13 raw scaled copy of a screen texture")
@@ -55,7 +57,7 @@ def check(path):
                 fails.append(f"idle/menu window with {w['installs']} installs/frame and no fxaa anywhere (the menu burial)")
     # 8. The menu phase needs the f0 plants (0340+): some installs in idle windows that have resolves.
     #    (Only a warning: pre-0340 logs legitimately read 0.0 here.)
-    if idle and not any(w['installs'] > 0 for w in idle):
+    if not native_front and idle and not any(w['installs'] > 0 for w in idle):
         warns.append("no installs in any idle window (menus unpainted - pre-0340 behavior)")
     return fails, warns
 

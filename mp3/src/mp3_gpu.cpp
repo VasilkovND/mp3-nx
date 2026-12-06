@@ -24,6 +24,7 @@
 // Without it the runtime drops the game's Vd* calls ("no GPU emulation loaded") and the render thread waits
 // forever for a GPU that never reads its commands.
 
+#include "mp3_lod.h"
 #include "mp3_gpu.h"
 
 void mp3_log_main_thread();  // src/mp3_guards.cpp
@@ -72,6 +73,11 @@ void mp3_log_main_thread();  // src/mp3_guards.cpp
 #include <string>
 #include <filesystem>
 
+#include "rect_list_1_dksh.h"
+#include "rect_list_4_dksh.h"
+#include "rect_list_8_dksh.h"
+#include "rect_list_22_dksh.h"
+
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/ui/deko3d/presentador.h>
@@ -81,6 +87,7 @@ void mp3_log_main_thread();  // src/mp3_guards.cpp
 #include <rex/x360/peticion.h>
 #include <rex/x360/xenos.h>
 
+#include "mp3_menu.h"
 #include "mp3_shaders.h"
 #include "mp3_resolution.h"
 
@@ -117,7 +124,10 @@ REXCVAR_DECLARE(int32_t, nfsmw_dk_sombras_sesgo_pitch);
 // were tried against the streaks (which were the vertex index and the computed-index fetches, not stale vertices):
 // they hashed 14-20 MB of vertices a frame and the ring thread went from 9 % to 40 % of a core.
 REXCVAR_DECLARE(bool, nfsmw_dk_geometria_muestreo);
-REXCVAR_DECLARE(int32_t, nfsmw_dk_perfil_gpu_s);  // the renderer's periodic GPU profile (telemetry only)
+REXCVAR_DECLARE(bool, x360_sondar_tonemap);
+REXCVAR_DECLARE(int32_t, nfsmw_dk_perfil_gpu_s);
+REXCVAR_DECLARE(bool, x360_perfil_solo_marcas);
+REXCVAR_DECLARE(int32_t, x360_perfil_lento_ms);
 // Safe mode (ZL + ZR + Right, mode 1): every shortcut the renderer took for NFS Most Wanted off at once, to tell whether
 // one of them breaks Dead Space 2 (each changes what is drawn when its guess about the game is wrong). The SDK reads
 // them on every use, so they switch while the game runs.
@@ -290,13 +300,22 @@ REXCVAR_DEFINE_BOOL(mp3_bins_visibles, false, "MP3",
 REXCVAR_DEFINE_BOOL(mp3_z_borrado_del_juego, true, "MP3",
                     "Los borrados de profundidad emulados escriben la profundidad que trae el rectangulo de borrado de "
                     "Direct3D (la del juego) en vez de adivinarla por la direccion de los dibujos");
+REXCVAR_DEFINE_INT32(mp3_perfil_gpu_s, 0, "MP3",
+                     "Sin telemetria, mide un fotograma GPU cada N segundos sin repetir dibujos (0: apagado)")
+    .range(0, 3600);
+REXCVAR_DEFINE_INT32(mp3_perfil_lento_ms, 45, "MP3",
+                     "Umbral de fotograma lento en ms para activar el perfil GPU (0: apagado)")
+    .range(0, 1000);
+REXCVAR_DEFINE_BOOL(mp3_shaders_ligeros, true, "MP3",
+                    "Usa shaders ligeros para sangre, materiales de personajes y pases de pantalla compatibles");
 REXCVAR_DEFINE_BOOL(mp3_perfil_pilas, true, "MP3",
                     "Crea logs/rex/perfil_pilas.flag al arrancar (con o sin telemetria.flag): el perfil de CPU muestrea "
                     "las pilas de cada hilo cada 1 ms (rex_perfil.log), ~8 % mas lento; ZL + ZR + R lo cambia jugando");
 #endif
 
 void Mp3AplicarPrioridades();  // mp3_perf_hooks.cpp
-void Mp3AplicarDetalle(uint8_t* base);  // mp3_detail.cpp
+REXCVAR_DECLARE(bool, mp3_lod_adaptativo);
+void Mp3AplicarDetalle(uint8_t* base, double factor);  // mp3_detail.cpp
 
 namespace mp3::gpu {
 namespace {
@@ -342,6 +361,27 @@ struct Reader {
     return value;
   }
   void Skip(uint32_t words) { pos = mask ? ((pos + words) & mask) : (pos + words); }
+
+  // The host register file is separate from guest command memory. Process each
+  // contiguous span together so byte swapping and change detection can vectorize.
+  bool ReadConstants(uint32_t* __restrict dst, uint32_t words) {
+    uint32_t changed = 0;
+    while (words) {
+      const uint32_t span = mask ? std::min(words, mask - pos + 1) : words;
+      const uint8_t* src = base + size_t(pos) * 4;
+      for (uint32_t i = 0; i < span; ++i) {
+        uint32_t value;
+        std::memcpy(&value, src + size_t(i) * 4, sizeof(value));
+        value = __builtin_bswap32(value);
+        changed |= dst[i] ^ value;
+        dst[i] = value;
+      }
+      Skip(span);
+      dst += span;
+      words -= span;
+    }
+    return changed != 0;
+  }
 };
 
 bool Compare(uint32_t info, uint32_t value, uint32_t reference) {
@@ -443,11 +483,19 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
         std::filesystem::remove(stack_flag, ec);  // left by an earlier telemetry run
       }
       REXLOG_INFO("[gpu] telemetry {}", telemetry_ ? "on (telemetria.flag)" : "off");
+      REXCVAR_SET(x360_perfil_lento_ms, REXCVAR_GET(mp3_perfil_lento_ms));
       // The renderer's GPU profile of a frame every 20 s (a barrier and two timestamps around each of ~1300 draws, the
       // first draw of each pass drawn twice) and the frame structure traces (hundreds of log lines to the SD card once
       // a minute) are telemetry too: each was a visible hitch.
-      if (!telemetry_) {
-        REXCVAR_SET(nfsmw_dk_perfil_gpu_s, 0);
+      if (telemetry_) {
+        REXCVAR_SET(x360_sondar_tonemap, true);
+      } else {
+        const int intervalo = REXCVAR_GET(mp3_perfil_gpu_s);
+        REXCVAR_SET(nfsmw_dk_perfil_gpu_s, intervalo);
+        if (intervalo > 0) {
+          REXCVAR_SET(x360_perfil_solo_marcas, true);
+          REXLOG_INFO("[gpu] GPU pass timing every {} s", intervalo);
+        }
       }
       hide_glow_ = std::filesystem::exists(rex::filesystem::GetExecutableFolder() / "sin_resplandor.flag", ec);
       if (hide_glow_) REXLOG_INFO("[gpu] sin_resplandor.flag: lamp glows and coronas are not drawn");
@@ -734,9 +782,10 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   // 0x82A931B4, which picks model detail levels and releases drawables. Written at each Swap when it changes.
   // The ring thread's own priority (mp3_prioridad_anillo) and the game threads' (mp3_perf_hooks.cpp), at each Swap
   // when they change.
+  double factor_detalle_ = 1.0;
   void AplicarPrioridades() {
     Mp3AplicarPrioridades();
-    Mp3AplicarDetalle(memory_ ? memory_->virtual_membase() : nullptr);
+    Mp3AplicarDetalle(memory_ ? memory_->virtual_membase() : nullptr, factor_detalle_);
     mp3::resolucion::InformarTamanos(memory_);  // run 20: where the 1280x720 comes from at 540p
 #if defined(__SWITCH__)
     const int32_t pedida = REXCVAR_GET(mp3_prioridad_anillo);
@@ -822,14 +871,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       generation = &generacion_fetch_;
     }
     if (generation && n && REXCVAR_GET(mp3_registros_en_bloque)) {
-      uint32_t* const regs = registers_.data() + index;
-      uint32_t changed = 0;
-      for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t value = data.Read();
-        changed |= regs[i] ^ value;
-        regs[i] = value;
-      }
-      if (changed) {
+      if (data.ReadConstants(registers_.data() + index, n)) {
         ++*generation;
       }
       return;
@@ -880,6 +922,15 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     destinos_ = rex::x360::CrearDestinosDeko3d(
         static_cast<rex::deko3d::ProveedorDeko3d*>(provider_.get()), memory_, GanchosImagen());
     if (destinos_) {
+      rect_shader_ready_ = destinos_->CargarShaderRectangulos(rect_list_22_dksh);
+      if (rect_shader_ready_) {
+        // Low TEXCOORD locations and COLOR0 (location 16), smallest layout first.
+        destinos_->CargarVarianteRectangulos(rect_list_1_dksh, 0x10001);
+        destinos_->CargarVarianteRectangulos(rect_list_4_dksh, 0x1000F);
+        destinos_->CargarVarianteRectangulos(rect_list_8_dksh, 0x100FF);
+      }
+      REXLOG_INFO("[gpu] rectangle lists: {}", rect_shader_ready_ ? "geometry shader" : "CPU expansion");
+      mp3::shaders::Global().PrecargarParaEscena(*destinos_);
       // The scene's width for the passes' categories and the sky deferral (the frame's size, AnchoJuego).
       rex::x360::g_ancho_escena.store(AnchoJuego(), std::memory_order_relaxed);
       REXLOG_INFO("[gpu] deko3d renderer backend up (minimal renderer: draws, resolves and the Swap's frontbuffer); "
@@ -1186,6 +1237,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       case xenos::PM4_XE_SWAP:
 #if MP3_DEKO3D
         FrameTraceSwap();
+        if (const int filtro = mp3::menu::FiltroSombrasElegido(); filtro >= 0 && skip_mode_ != 1) {
+          REXCVAR_SET(nfsmw_nativo_pcf_barato, filtro != 0);
+        }
         ++frame_serial_;
 #endif
         // VdSwap writes "SWAP", the frontbuffer's physical address and its size. The renderer presents whatever is
@@ -1467,11 +1521,8 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
         const uint32_t n = data.Read() & 0xFFF;
         const uint32_t base = ConstantBase(type_index);
         if (base != UINT32_MAX) {
-          const uint8_t* source = memory_->TranslatePhysical(address);
-          const uint32_t index = base + (type_index & 0x7FF);
-          for (uint32_t i = 0; i < n; ++i) {
-            WriteRegister(index + i, rex::memory::load_and_swap<uint32_t>(source + size_t(i) * 4));
-          }
+          Reader source{memory_->TranslatePhysical(address), 0, 0, n};
+          WriteRegisters(base + (type_index & 0x7FF), source, n);
         }
         break;
       }
@@ -1638,7 +1689,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     REXCVAR_SET(nfsmw_nativo_saltar_invisibles, on);
     REXCVAR_SET(nfsmw_nativo_sin_ps_sin_color, on);
     REXCVAR_SET(nfsmw_nativo_sin_desenfoque, on);
-    REXCVAR_SET(nfsmw_nativo_pcf_barato, on);
+    REXCVAR_SET(nfsmw_nativo_pcf_barato, on && mp3::menu::FiltroSombrasElegido() != 0);
     REXCVAR_SET(nfsmw_nativo_sombra_minimo, on);
     REXCVAR_SET(nfsmw_nativo_z_temprana, on);
     REXCVAR_SET(nfsmw_nativo_cielo_aplazado, on);
@@ -1779,9 +1830,16 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
 
   // An IM_LOAD / IM_LOAD_IMMEDIATE of type 0 (VS) or 1 (PS), its microcode in microcode_ (host order).
   void ShaderLoaded(uint32_t type, uint32_t physical) {
-    const rex::x360::EntradaShader* entry = mp3::shaders::Global().Identificar(type == 0, physical, microcode_);
+    auto& shaders = mp3::shaders::Global();
+    const rex::x360::EntradaShader* entry = shaders.Identificar(type == 0, physical, microcode_);
     if (type == 1) {
       ps_ = entry;
+      ps_ligero_ = shaders.PixelLigero(entry);
+      const uint64_t contenedor = entry ? entry->huella_contenedor : 0;
+      material_multitud_ = mp3::shaders::EsMaterialClub(contenedor);
+      const bool especializado = material_multitud_ ||
+                                 contenedor == UINT64_C(0x7609817572CBC302) || contenedor == UINT64_C(0xB306C013CE3D8240);
+      especializacion_ligera_ = especializado ? (1u << 21) : 0u;
       return;
     }
     // The same vertex shader loaded again from the same address (D3D reloads it for every draw that sets it): its
@@ -2025,8 +2083,11 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     const bool depth_fill = !msaa && (initiator & 0x3F) == 8 && (initiator >> 16) == 3 &&
                             (Register(g::XE_GPU_REG_RB_MODECONTROL) & 0x7) == 5 && (depthcontrol & 0x6) == 0x6 &&
                             ((depthcontrol >> 4) & 0x7) == 7;
-    if (!vs_ && ((msaa && (Register(g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR) & 0x3FFF) >= 0x2000) || rect_clear ||
-                 depth_fill)) {
+    // Identifying the inline XDK VS must preserve the fast color/depth clears
+    // previously handled here, including clears through an aliased MSAA view.
+    const bool xdk_rect_vs = vs_ && vs_->huella_contenedor == mp3::shaders::kXdkRectVs;
+    const bool full_msaa_clear = msaa && (Register(g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR) & 0x3FFF) >= 0x2000;
+    if ((!vs_ || xdk_rect_vs) && (full_msaa_clear || rect_clear || depth_fill)) {
       if (draw_tracing_) DrawTraceLine(true, "Direct3D clear, emulated");
       EmulateClear(msaa);
       return;
@@ -2060,6 +2121,13 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       if (draw_tracing_) DrawTraceLine(false, "no VS");
       return;
     }
+    // The inline pair has its own COLOR0 linkage. An unrelated translated VS
+    // may map the same Xenos export to another host varying.
+    const bool xdk_rect_ps = ps_ && ps_->huella_contenedor == mp3::shaders::kXdkRectPs;
+    if (!depth_only && xdk_rect_vs != xdk_rect_ps) {
+      if (draw_tracing_) DrawTraceLine(false, "unpaired XDK rectangle shader");
+      return;
+    }
     if (!ps_ && !depth_only) {
       ++sin_ps_;
       return;
@@ -2091,7 +2159,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
                (Register(g::XE_GPU_REG_RB_DEPTHCONTROL) & 0x4) && depth_vs_frame_.size() < 256) {
       ++depth_vs_frame_[vs_->numero];
     }
-    if (ps_) LogExposureConstants();
+    if (ps_ && (telemetry_ || draw_tracing_)) LogExposureConstants();
     if (OmittedVs(vs_->huella_contenedor)) {
       if (draw_tracing_) DrawTraceLine(false, "omitted (mp3_omitir_vs)");
       return;
@@ -2159,10 +2227,12 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       request.registros = alias.Apply(msaa);
       ++generacion_encuadre_;  // the scaled viewport and scissor are not the mirror's
     }
-    const bool rect_list = ExpandRectList(alias);
+    const bool rect_list = !rect_shader_ready_ && ExpandRectList(alias);
     if (rect_list) ++generacion_fetch_;  // the fetch constant points at our quads
     request.vs = vs_;
-    request.ps = ps_;
+    const bool shaders_ligeros = mp3::menu::ShadersLigeros();
+    request.ps = shaders_ligeros ? ps_ligero_ : ps_;
+    request.especializacion_ps = shaders_ligeros ? especializacion_ligera_ : 0u;
     request.vs_microcodigo = vs_microcode_;
     request.generacion_vs = generacion_vs_;
     request.generacion_constantes_vs = generacion_constantes_vs_;
@@ -2219,18 +2289,21 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     // white (nothing of the kind in cutscenes); the gameplay tonemaps get the cutscene's bloom scale instead. Only
     // c139.z (the calm picture's scale; the mask blends towards c139.w, the effects' own): the game rewrites c139.
     const float bloom_juego = float(REXCVAR_GET(mp3_bloom_juego));
-    if (bloom_juego > 0.0f && ps_ &&
+    const bool scale_bloom = bloom_juego > 0.0f && bloom_juego != 1.0f && ps_ &&
         (ps_->huella_contenedor == UINT64_C(0x6671591252A5BCE2) ||
          ps_->huella_contenedor == UINT64_C(0xFE226603F40E2533) ||
-         ps_->huella_contenedor == UINT64_C(0x009B4466C815681B))) {
+         ps_->huella_contenedor == UINT64_C(0x009B4466C815681B));
+    uint32_t saved_bloom = 0;
+    if (scale_bloom) {
       uint32_t& word = registers_[0x4000 + (256 + 139) * 4 + 2];
+      saved_bloom = word;
       word = std::bit_cast<uint32_t>(std::bit_cast<float>(word) * bloom_juego);
       ++generacion_constantes_ps_;
       request.generacion_constantes_ps = generacion_constantes_ps_;
     }
     // mp3_exposicion: the tonemap's Exposures (c137.xy) scaled for this draw, before its curve (not a ramp on the
     // output: the highlights keep their roll-off).
-    const float exposure = float(REXCVAR_GET(mp3_exposicion));
+    const float exposure = float(mp3::menu::Exposicion());
     const bool exposure_scaled = exposure != 1.0f && ps_ && IsTonemap(ps_->huella_contenedor);
     std::array<uint32_t, 2> saved_exposures{};
     if (exposure_scaled) {
@@ -2305,9 +2378,15 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       request.generacion_encuadre = generacion_encuadre_;
     }
     const bool drawn = destinos_->Dibujar(request);
+    if (drawn && material_multitud_ && !depth_only)
+      frame_.indices_multitud += initiator >> 16;
     if (post_sin_stencil) registers_[g::XE_GPU_REG_RB_DEPTHCONTROL] = saved_depthctl_post;
     if (post_sin_alpha) registers_[g::XE_GPU_REG_RB_COLORCONTROL] = saved_colorctl_post;
     if (color_sin_sesgo) registers_[rex::graphics::XE_GPU_REG_RB_COLOR_INFO] = color_info;
+    if (scale_bloom) {
+      registers_[0x4000 + (256 + 139) * 4 + 2] = saved_bloom;
+      ++generacion_constantes_ps_;
+    }
     if (exposure_scaled) {
       for (uint32_t i = 0; i < 2; ++i) registers_[0x4000 + (256 + 137) * 4 + i] = saved_exposures[i];
       ++generacion_constantes_ps_;
@@ -3311,6 +3390,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
 
   struct FrameState {
     uint64_t draws = 0;              // geometry draws in the frame being counted
+    uint64_t indices_multitud = 0;
     uint64_t predicated_skipped = 0;
   };
 
@@ -3375,6 +3455,11 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       REXLOG_INFO("[draws] trace {} of a light frame ({} draws in the previous one)", draw_traces_, frame_.draws);
     }
     if (first_swap_ == Clock::time_point{}) first_swap_ = now;
+    const double ms = lod_swap_ == Clock::time_point{} ? 0.0 :
+        std::chrono::duration<double, std::milli>(now - lod_swap_).count();
+    factor_detalle_ = lod_budget_.Update(ms, frame_.draws, frame_.indices_multitud,
+                                        REXCVAR_GET(mp3_lod_adaptativo), mp3::menu::LodMultitud());
+    lod_swap_ = now;
     last_frame_draws_ = frame_.draws;
     frame_ = {};
   }
@@ -3657,6 +3742,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   std::vector<uint32_t> vs_microcode_;  // the last VS load, as D3D patched it
   const rex::x360::EntradaShader* vs_ = nullptr;
   const rex::x360::EntradaShader* ps_ = nullptr;
+  const rex::x360::EntradaShader* ps_ligero_ = nullptr;
+  uint32_t especializacion_ligera_ = 0;
+  bool material_multitud_ = false;
   std::unordered_map<uint64_t, uint64_t> vs_generations_;
   uint64_t generacion_vs_ = 0, generacion_constantes_vs_ = 0, generacion_constantes_ps_ = 0;
   uint64_t generacion_fetch_ = 0, generacion_encuadre_ = 0;
@@ -3674,8 +3762,11 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   uint64_t frame_serial_ = 1;        // Swaps seen, for drawn_targets_
   // Color targets (EDRAM base, format, pitch) drawn into, with the frame they were last drawn in.
   std::unordered_map<uint32_t, uint64_t> drawn_targets_;
+  bool rect_shader_ready_ = false;
   uint32_t rect_buffer_ = 0;         // guest buffer with the rectangle lists made quads (ExpandRectList)
   uint32_t rect_buffer_size_ = 0;
+  mp3::PedLodBudget lod_budget_;
+  Clock::time_point lod_swap_{};
   uint64_t last_frame_draws_ = 0;   // geometry draws of the last finished frame
   uint32_t packet_trace_n_ = 0;     // [pm4] lines of the traced frame
   uint32_t queries_logged_ = 0;     // [query] lines

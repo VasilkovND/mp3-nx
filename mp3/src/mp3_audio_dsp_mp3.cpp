@@ -1023,7 +1023,7 @@ inline PPCVRegister RsUnpackLow(const PPCVRegister& x) {  // halfwords 4-7
 }
 inline PPCVRegister RsSample(const PPCVRegister& x) {  // vcsxwfp x, 15
   PPCVRegister r;
-  vst1q_f32(r.f32, vmulq_f32(vcvtq_f32_s32(vld1q_s32(x.s32)), vdupq_n_f32(0x1p-15f)));
+  vst1q_f32(r.f32, vcvtq_n_f32_s32(vld1q_s32(x.s32), 15));
   return r;
 }
 inline PPCVRegister RsShift1(const PPCVRegister& x) {  // vsrw x, splat(1)
@@ -1033,7 +1033,7 @@ inline PPCVRegister RsShift1(const PPCVRegister& x) {  // vsrw x, splat(1)
 }
 inline PPCVRegister RsFraction(const PPCVRegister& x) {  // vcuxwfp x, 31 (x below 2^31: the signed conversion)
   PPCVRegister r;
-  vst1q_f32(r.f32, vmulq_f32(vcvtq_f32_s32(vld1q_s32(x.s32)), vdupq_n_f32(0x1p-31f)));
+  vst1q_f32(r.f32, vcvtq_n_f32_s32(vld1q_s32(x.s32), 31));
   return r;
 }
 inline PPCVRegister RsAdd(const PPCVRegister& a, const PPCVRegister& b) {  // vadduwm
@@ -1190,11 +1190,10 @@ REX_EXTERN(mp3_XAudioResampleMp3) {
         r3 = uint32_t(q);
         for (int m = 0; m < 4; ++m) {
           const int32x4_t both = vreinterpretq_s32_u8(vrev16q_u8(vreinterpretq_u8_u32(pairs[m])));
-          const float32x4_t x0 =
-              vmulq_f32(vcvtq_f32_s32(vshrq_n_s32(vshlq_n_s32(both, 16), 16)), vdupq_n_f32(0x1p-15f));
-          const float32x4_t x1 = vmulq_f32(vcvtq_f32_s32(vshrq_n_s32(both, 16)), vdupq_n_f32(0x1p-15f));
-          const float32x4_t f = vmulq_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(vshrq_n_u32(frac[m], 1))),
-                                          vdupq_n_f32(0x1p-31f));
+          // SCVTF with fraction bits includes the exact power-of-two scale of the guest's conversion.
+          const float32x4_t x0 = vcvtq_n_f32_s32(vshrq_n_s32(vshlq_n_s32(both, 16), 16), 15);
+          const float32x4_t x1 = vcvtq_n_f32_s32(vshrq_n_s32(both, 16), 15);
+          const float32x4_t f = vcvtq_n_f32_s32(vreinterpretq_s32_u32(vshrq_n_u32(frac[m], 1)), 31);
           const float32x4_t out = vfmaq_f32(x0, vsubq_f32(x1, x0), f);
           vst1q_u8(REX_RAW_ADDR(uint32_t(r4 + 16 * m)), vqtbl1q_u8(vreinterpretq_u8_f32(out), reverse));
           frac[m] = vaddq_u32(frac[m], advance);

@@ -1,0 +1,421 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 25e1b55..919e36a 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -234,6 +234,7 @@ class RenderDk final : public DestinosNativos {
+   bool Dibujar(const PeticionDibujo& peticion) override;  // nfsmw_dk_dibujos.cpp
+   void PedirVolcado() override { volcado_pedido_ = true; }
+   bool CargarShaderRectangulos(std::span<const uint8_t> dksh) override;
++  void CargarVarianteRectangulos(std::span<const uint8_t> dksh, uint32_t salidas) override;
+   EstadisticasDibujos EstadisticasDeDibujos() const override;
+   void EsperarSubidas() override {}  // vertices are copied on the ring thread, before Dibujar returns
+   uint64_t CopiasProfundidad() const override { return copias_profundidad_; }
+@@ -372,8 +373,18 @@ class RenderDk final : public DestinosNativos {
+   // A resolved texture read with a fetch constant's exp_adjust (dword 3 bits 13-18): the GPU scales what it fetches by
+   // 2^exp_adjust; a scaled copy is sampled instead (texturas.cpp). fraccion_16: a 16-bit fixed-point fetch as a
+   // fraction (the resolve holds the 16-bit integers): / 65535 too.
+-  const ImagenDk* ResueltaEscalada(const ImagenDk& resuelta, int32_t exp_adjust, bool fraccion_16);
+-  std::unordered_map<uint64_t, ConvertidaSigno> escaladas_;
++  const ImagenDk* ResueltaEscalada(const ImagenDk& origen, int32_t exp_adjust, bool fraccion_16,
++                                  uint32_t ancho, uint32_t alto);
++  struct ClaveEscalada {
++    uint64_t serie, vista;
++    bool operator==(const ClaveEscalada&) const = default;
++  };
++  struct HashEscalada {
++    size_t operator()(const ClaveEscalada& k) const {
++      return std::hash<uint64_t>{}(k.serie ^ (k.vista * UINT64_C(0x9E3779B97F4A7C15)));
++    }
++  };
++  std::unordered_map<ClaveEscalada, ConvertidaSigno, HashEscalada> escaladas_;
+   deko::Subida Reservar(uint32_t bytes, uint32_t alineacion);
+ 
+   // ---- Render targets and resolved textures (nfsmw_dk_destinos.cpp)
+@@ -906,6 +917,10 @@ class RenderDk final : public DestinosNativos {
+   std::shared_ptr<Bandeja> bandeja_ = std::make_shared<Bandeja>();
+   std::unordered_map<uint64_t, bool> en_fondo_;  // keys queued (by a hash of the key)
+   DkShader gs_rectangulos_{};
++  std::vector<std::pair<uint32_t, std::unique_ptr<DkShader>>> gs_rectangulos_variantes_;
++  uint64_t rectangulos_compactos_ = 0, informe_rectangulos_compactos_ = 0;
++  uint64_t recortes_escalados_ = 0, informe_recortes_escalados_ = 0;
++  uint64_t z_estencil_lectura_ = 0, informe_z_estencil_lectura_ = 0;
+   bool gs_rectangulos_valido_ = false;
+   DkShader fs_vacio_{};
+   bool fs_vacio_valido_ = false;
+@@ -975,6 +990,8 @@ class RenderDk final : public DestinosNativos {
+     uint32_t numero = 0, espec = 0, variante = 0;
+     bool vertices = false;
+     uint32_t registros = 0, bytes_codigo = 0, scratch = 0;
++    const DkShader* gs_rectangulo = nullptr;
++    bool z_segura = false;
+   };
+   std::unordered_map<const DkShader*, DatosShaderDk> datos_shaders_;
+   std::set<uint32_t> vs_enormes_;
+diff --git a/include/rex/x360/destinos.h b/include/rex/x360/destinos.h
+index 0db38a7..1677f2d 100644
+--- a/include/rex/x360/destinos.h
++++ b/include/rex/x360/destinos.h
+@@ -120,6 +120,7 @@ class DestinosNativos {
+   virtual void PedirVolcado() {}
+   // Optional geometry stage for titles supplying their translated VS/PS varying layout.
+   virtual bool CargarShaderRectangulos(std::span<const uint8_t>) { return false; }
++  virtual void CargarVarianteRectangulos(std::span<const uint8_t>, uint32_t) {}
+   virtual EstadisticasDibujos EstadisticasDeDibujos() const = 0;
+   // Deferred vertex copies finished: before returning the read pointer to the game.
+   virtual void EsperarSubidas() = 0;
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 8d49a4d..840bb8b 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -41,6 +41,7 @@ REXCVAR_DECLARE(bool, x360_edram_instalar_escena);  // edram.cpp (0322)
+ REXCVAR_DECLARE(bool, x360_edram_instalar_en_resolve);  // edram.cpp (0329)
+ REXCVAR_DECLARE(bool, x360_edram_escena_bajo_interfaz);  // edram.cpp (0335)
+ REXCVAR_DECLARE(bool, x360_edram_interfaz);  // edram.cpp (0328)
++REXCVAR_DECLARE(bool, x360_sondar_tonemap);
+ REXCVAR_DEFINE_BOOL(x360_copias_directas, true, "X360",
+                     "Usa shaders sin constantes para copias de color 1:1 sin desplazamiento ni sesgo");
+ REXCVAR_DEFINE_BOOL(x360_copias_sin_barrera, true, "X360",
+@@ -2722,7 +2723,7 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+     const uint64_t base = uint64_t(p.base & 0x1FFFFFFF);
+     // Tiny 32-bit float read-backs (GTA IV's exposure: the adapted luminance 8x1, the 8x5 before it): their values in
+     // the log every 300 frames per address, to see the exposure without a frame dump.
+-    if (formato_copia == 36 && p.ancho * p.alto <= 64) {
++    if (REXCVAR_GET(x360_sondar_tonemap) && formato_copia == 36 && p.ancho * p.alto <= 64) {
+       uint64_t& ultimo = lecturas_registradas_[p.base];
+       if (fotograma_ >= ultimo + 300 || ultimo == 0) {
+         ultimo = fotograma_;
+@@ -3272,6 +3273,9 @@ void RenderDk::InformePeriodico() {
+     informe_cielos_ = cielo_aplazados_;
+     informe_copias_3d_ = copias_3d_;
+     informe_copias_directas_ = copias_directas_;
++    informe_rectangulos_compactos_ = rectangulos_compactos_;
++    informe_recortes_escalados_ = recortes_escalados_;
++    informe_z_estencil_lectura_ = z_estencil_lectura_;
+     informe_barreras_fragmentos_ = barreras_fragmentos_;
+     informe_frontales_ = frontales_ahorrados_;
+     informe_bandas_ = bandas_completadas_;
+@@ -3409,6 +3413,11 @@ void RenderDk::InformePeriodico() {
+       frontal_apagado_ ? "APAGADO por una lectura tardia" : "activo", double(bandas_completadas_ - informe_bandas_) / fotogramas,
+       dibujos ? double(registros_empujados_ - informe_registros_empujados_) / double(dibujos) : 0.0,
+       dibujos ? double(empujes_ - informe_empujes_) / double(dibujos) : 0.0);
++  X360_INFORME(
++      "[deko3d] por fotograma: {:.1f} rectangulos compactos, {:.2f} recortes HDR fusionados, {:.1f} dibujos Z temprana con estencil de lectura",
++      double(rectangulos_compactos_ - informe_rectangulos_compactos_) / fotogramas,
++      double(recortes_escalados_ - informe_recortes_escalados_) / fotogramas,
++      double(z_estencil_lectura_ - informe_z_estencil_lectura_) / fotogramas);
+   X360_INFORME(
+       "[deko3d] comprobacion de texturas: por fotograma {:.2f} MB leidos para sus huellas, {:.2f} MB ahorrados por "
+       "muestreo ({:.1f} recomprobaciones solo con la muestra), {:.1f} aplazadas por el presupuesto; muestreo {} ({} "
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 69238f2..5900620 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -42,6 +42,11 @@ REXCVAR_DEFINE_INT32(x360_vs_codigo_max_kb, 256, "X360",
+                      "desborda: segundos por dibujo); 0 = todos");
+ REXCVAR_DEFINE_BOOL(x360_sondar_tonemap, false, "X360",
+                     "Lee texeles de las entradas del tonemap cada 10 segundos para diagnostico");
++REXCVAR_DEFINE_BOOL(x360_perfil_solo_marcas, false, "X360",
++                    "Mide los dibujos sin repetirlos ni insertar barreras completas en el perfil");
++REXCVAR_DEFINE_BOOL(x360_z_estencil_lectura, true, "X360",
++                    "Descarta pronto fragmentos ocultos cuando profundidad y estencil son de solo lectura");
++REXCVAR_DEFINE_BOOL(x360_rectangulos_compactos, true, "X360", "Emite solo los grupos de atributos que consume el pixel shader");
+ REXCVAR_DECLARE(bool, x360_volcado_en_vivo);  // destinos.cpp
+ REXCVAR_DECLARE(bool, x360_traza_fetch_escalado);  // texturas.cpp (0312)
+ REXCVAR_DECLARE(bool, x360_edram_8bits_a_flotante);  // edram.cpp (0320)
+@@ -152,6 +157,14 @@ REXCVAR_DEFINE_STRING(x360_diag_ps, "", "X360",
+                       "lineas por shader como mucho)");
+ 
+ namespace {
++
++bool EstencilSoloLectura(uint32_t control, bool dos_caras, uint32_t frente, uint32_t dorso) {
++  // Xenos KEEP is zero. A zero write mask also makes all three outcomes read-only.
++  const bool frente_escribe = ((control >> 11) & 0x1FF) && (frente & 0xFF0000);
++  const bool dorso_escribe = dos_caras && ((control >> 23) & 0x1FF) && (dorso & 0xFF0000);
++  return !frente_escribe && !dorso_escribe;
++}
++
+ // x360_diag_ps: is this pixel shader one of the listed ones, with lines left to log.
+ bool DiagPs(const rex::x360::EntradaShader* ps) {
+   if (!ps) return false;
+@@ -979,6 +992,13 @@ bool RenderDk::CargarShaderRectangulos(std::span<const uint8_t> dksh) {
+   return gs_rectangulos_valido_;
+ }
+ 
++void RenderDk::CargarVarianteRectangulos(std::span<const uint8_t> dksh, uint32_t salidas) {
++  auto shader = std::make_unique<DkShader>();
++  if (nucleo_.CargarShader(*shader, dksh, "rectangle list (compact)")) {
++    gs_rectangulos_variantes_.emplace_back(salidas, std::move(shader));
++  }
++}
++
+ // ---- The deferred sky
+ 
+ void RenderDk::EmitirCieloPendiente() {
+@@ -1131,6 +1151,27 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+           std::memcpy(programa, dksh.data() + cabecera[4], sizeof(programa));
+           datos.registros = programa[2];
+           datos.scratch = programa[5];
++          // uam's Maxwell pixel header has one input-map byte per generic location at offset 24.
++          // Read the compiled variant so specialization or a replacement shader cannot hide an input.
++          const uint64_t sph = uint64_t(cabecera[2]) + programa[1];
++          if (!entrada.vertices && programa[0] == 1 && uint64_t(programa[1]) + 80 <= cabecera[3] &&
++              sph + 80 <= dksh.size() && (dksh[sph] & 31u) == 2) {
++            uint32_t word0, outputs;
++            std::memcpy(&word0, dksh.data() + sph, sizeof(word0));
++            std::memcpy(&outputs, dksh.data() + sph + 76, sizeof(outputs));
++            // No global stores, depth export or sample-mask export in this exact pixel program.
++            datos.z_segura = !(word0 & (1u << 16)) && !(outputs & 3u);
++            uint32_t entradas = 0;
++            for (unsigned i = 0; i < 32; ++i) {
++              if (dksh[sph + 24 + i]) entradas |= 1u << i;
++            }
++            for (const auto& [salidas_gs, gs] : gs_rectangulos_variantes_) {
++              if ((entradas & ~salidas_gs) == 0) {
++                datos.gs_rectangulo = gs.get();
++                break;
++              }
++            }
++          }
+         }
+       }
+       datos_shaders_[puntero] = datos;
+@@ -1612,7 +1653,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // throttled to one per 10 s: garbage bytes at a right base = the words (or the memory behind them) are stale;
+   // right bytes at a wrong base = the words point elsewhere; right words and bytes = the binding is clean and the
+   // layout or the upload is left. Settles it in one run.
+-  if (ps && !entrada->enlaces.empty() && p.vs) {
++  if (REXCVAR_GET(x360_sondar_tonemap) && ps && !entrada->enlaces.empty() && p.vs) {
+     static const uint64_t kTonemapas[4] = {UINT64_C(0x6671591252A5BCE2), UINT64_C(0xFE226603F40E2533),
+                                            UINT64_C(0xCD9469857A0C532A), UINT64_C(0x009B4466C815681B)};
+     uint32_t tonemap = 4;
+@@ -2193,20 +2234,25 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     especializacion |= kSpecSinDesenfoque;
+   }
+   uint32_t variante_ps = clase.variante;
++  bool z_con_estencil = false;
+   // nfsmw_nativo_z_temprana, the Vulkan path's rule: a pixel shader that can discard (alpha test or its own kill)
+   // makes the GPU shade before testing depth, which only matters if the draw writes depth or stencil. When it only
+   // tests depth, testing first is exact and hidden fragments are not shaded. Not for the bright pass and the
+-  // composite (full-screen, no depth). Game occlusion queries are not measured by this backend, so there is no
+-  // count to protect.
+-  if (ps && claves[4] && mascaras && REXCVAR_GET(nfsmw_nativo_z_temprana)) {
++  // composite (full-screen, no depth). Preserve late coverage for active samples-passed queries.
++  if (ps && claves[4] && mascaras && oclusion_abiertas_.empty() && REXCVAR_GET(nfsmw_nativo_z_temprana)) {
+     const bool prueba_z = (control_profundidad >> 1) & 0x1;
+     const bool escribe_z = prueba_z && ((control_profundidad >> 2) & 0x1);
+     const bool estencil = control_profundidad & 0x1;
+     const bool ps_escribe_z = ps->salidas & 0x10;
+     const bool tardio = (especializacion & 0x2) || ps->descarta || ps_escribe_z;
+-    if (prueba_z && tardio && !escribe_z && !ps_escribe_z && !estencil && !clase.pantalla_completa_sin_z) {
+-      variante_ps |= kVarianteZTemprana;
+-      ++dibujos_z_temprana_;
++    if (prueba_z && tardio && !escribe_z && !ps_escribe_z && !clase.pantalla_completa_sin_z) {
++      if (!estencil) {
++        variante_ps |= kVarianteZTemprana;
++        ++dibujos_z_temprana_;
++      } else if (!clase.variante && REXCVAR_GET(x360_z_estencil_lectura)) {
++        z_con_estencil = EstencilSoloLectura(control_profundidad, estencil_dos_caras,
++                                            r[gr::XE_GPU_REG_RB_STENCILREFMASK], r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF]);
++      }
+     }
+   }
+   compartidas[64] = (r[kRegBooleanos] & 0xFFFF) | ((r[kRegBooleanos + 4] & 0xFFFF) << 16);
+@@ -2289,6 +2335,18 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+                                 : ps                                    ? InfoDe(*ps).interpoladores
+                                                                         : 0u);
+   const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
++  if (z_con_estencil && fs) {
++    const auto normal = datos_shaders_.find(fs);
++    if (normal != datos_shaders_.end() && normal->second.z_segura) {
++      const auto* temprana = ShaderDe(*ps, especializacion, 0, variante_ps | kVarianteZTemprana);
++      if (temprana && temprana != fs) {
++        fs = temprana;
++        variante_ps |= kVarianteZTemprana;
++        ++dibujos_z_temprana_;
++        ++z_estencil_lectura_;
++      }
++    }
++  }
+   if (!vs || !fs) {
+     return Rechazar(60, "shader sin DKSH");
+   }
+@@ -2310,6 +2368,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   }
+   nucleo_.InvalidarCodigoSiHaceFalta();  // code copied in the middle of a frame (rex/ui/deko3d/nucleo.h)
+   const DkShader* gs = tipo == 8 ? &gs_rectangulos_ : nullptr;
++  if (gs && REXCVAR_GET(x360_rectangulos_compactos)) {
++    const auto it = datos_shaders_.find(fs);
++    if (it != datos_shaders_.end() && it->second.gs_rectangulo) {
++      gs = it->second.gs_rectangulo;
++      ++rectangulos_compactos_;
++    }
++  }
+   if (vs != g_.vs || fs != g_.ps || gs != g_.gs) {
+     const DkShader* shaders[] = {vs, fs, gs};
+     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, gs ? 3 : 2);
+@@ -2906,7 +2971,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     // The repeat test: the first draw of a pass, when drawing it again changes nothing, is drawn and timed twice. A
+     // second time much faster than the first means the first paid for something else (a flush, a wait), not for
+     // its pixels.
+-    const bool repetir = marcar && repetible && dibujos_en_pase_ == 0 && perfil_marcas_.size() + 5 < kMarcasPerfil;
++    const bool pruebas = marcar && dibujos_en_pase_ == 0 && !REXCVAR_GET(x360_perfil_solo_marcas);
++    const bool repetir = pruebas && repetible && perfil_marcas_.size() + 5 < kMarcasPerfil;
+     // nfsmw_dk_perfil_variantes: a full-screen textured draw of that kind is also drawn, before its real second copy
+     // (the last one decides the image), with sampler 0 (bilinear, clamped, base level) on every texture (2), with the
+     // empty 1x1 textures (3), and writing only target 0 (4): which part of its cost is the sampling, the texture
+@@ -2927,7 +2993,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+     // nfsmw_dk_perfil_barrera: the first draw of each pass (and every copy of the tests) is timed after the GPU has
+     // finished everything before it, so no earlier work (a copy, a clear, a wait) is counted as the draw's.
+-    const bool barrera = marcar && (dibujos_en_pase_ == 0) && REXCVAR_GET(nfsmw_dk_perfil_barrera);
++    const bool barrera = pruebas && REXCVAR_GET(nfsmw_dk_perfil_barrera);
+     for (uint32_t k = 0; k < n_veces; ++k) {
+       const uint32_t vez = veces[k];
+       const DkGpuAddr marca_vez = perfil_gpu_ + DkGpuAddr(perfil_marcas_.size()) * 32;
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index d13d29d..f94b467 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -72,6 +72,11 @@ REXCVAR_DEFINE_BOOL(x360_traza_fetch_escalado, false, "X360",
+                     "copia escalada (la escena y el bloom de MP3 resuelven la misma direccion a traves de varias "
+                     "vistas de formato con biases de copia distintos; un error de potencia de dos en el neto es lo "
+                     "que blanquea la entrada del tonemap)");
++REXCVAR_DECLARE(bool, nfsmw_dk_compresion_color);
++REXCVAR_DEFINE_BOOL(x360_comprimir_vistas_hdr, true, "X360",
++                    "Compresion de color sin perdida en las vistas HDR grandes escritas y leidas por el motor 3D");
++REXCVAR_DEFINE_BOOL(x360_fundir_recorte_hdr, true, "X360",
++                    "Recorta y escala las resueltas de color flotante en un solo dibujo");
+ REXCVAR_DECLARE(bool, x360_resolve_exp_previsto);  // destinos.cpp
+ REXCVAR_DECLARE(bool, x360_resolve_16_fijo);  // destinos.cpp
+ 
+@@ -340,21 +345,24 @@ const ImagenDk* RenderDk::ResueltaConSigno(const ImagenDk& resuelta, uint32_t si
+     if (!Copiar3D(resuelta, 0, 0, resuelta.ancho, resuelta.alto, c.imagen, 0, 0, modos)) {
+       return nullptr;
+     }
+-    OlvidarEstado();  // the copy bound its own target and shaders; the draw binds its pass again
+     c.version = resuelta.version;
+     ++c.imagen.version;
+   }
+   return &c.imagen;
+ }
+ 
+-const ImagenDk* RenderDk::ResueltaEscalada(const ImagenDk& resuelta, int32_t exp_adjust, bool fraccion_16) {
++const ImagenDk* RenderDk::ResueltaEscalada(const ImagenDk& resuelta, int32_t exp_adjust, bool fraccion_16,
++                                           uint32_t ancho, uint32_t alto) {
+   if (escaladas_.size() > 64) {  // resolves recreated at other sizes leave theirs behind
+     for (auto& [clave, c] : escaladas_) {
+       DestruirImagen(c.imagen);
+     }
+     escaladas_.clear();
+   }
+-  ConvertidaSigno& c = escaladas_[(resuelta.serie << 9) | (fraccion_16 ? 0x100u : 0u) | uint32_t(exp_adjust & 0xFF)];
++  // Fetch dimensions are at most 8192; full-size views keep their own cache entry.
++  const uint64_t vista = (uint64_t(ancho) << 32) | (uint64_t(alto) << 16) |
++                        (fraccion_16 ? 0x100u : 0u) | uint32_t(exp_adjust & 0xFF);
++  ConvertidaSigno& c = escaladas_[{resuelta.serie, vista}];
+   const float escala = std::ldexp(fraccion_16 ? 1.0f / 65535.0f : 1.0f, exp_adjust);
+   if (!c.imagen.viva) {
+     const bool flotante = resuelta.formato == DkImageFormat_R32_Float || resuelta.formato == DkImageFormat_RG32_Float;
+@@ -363,18 +371,23 @@ const ImagenDk* RenderDk::ResueltaEscalada(const ImagenDk& resuelta, int32_t exp
+     const DkImageFormat formato = flotante ? resuelta.formato
+                                   : escala > 1.0f ? DkImageFormat_RGBA32_Float
+                                                   : DkImageFormat_RGBA16_Float;
+-    if (!CrearImagen(c.imagen, DkImageType_2D, formato, resuelta.ancho,
+-                     resuelta.alto, 1, 1, DkImageFlags_UsageRender, "resuelta con exp_adjust")) {
++    // These derived images only go from a 3D render target to a texture sampler. Avoid page padding on small views.
++    uint32_t flags = DkImageFlags_UsageRender;
++    if (ancho >= 240 && alto >= 128 && (formato == DkImageFormat_RGBA16_Float || formato == DkImageFormat_RGBA32_Float) &&
++        REXCVAR_GET(nfsmw_dk_compresion_color) && REXCVAR_GET(x360_comprimir_vistas_hdr)) {
++      flags |= DkImageFlags_HwCompression;
++    }
++    if (!CrearImagen(c.imagen, DkImageType_2D, formato, ancho, alto, 1, 1, flags, "resuelta con exp_adjust")) {
+       return nullptr;
+     }
+-    REXLOG_INFO("[deko3d] resuelta {}x{} leida con exp_adjust {}{} (x{}): copia escalada", resuelta.ancho, resuelta.alto,
++    REXLOG_INFO("[deko3d] resuelta {}x{} leida con exp_adjust {}{} (x{}): copia escalada", ancho, alto,
+                 exp_adjust, fraccion_16 ? " como fraccion de 16 bits" : "", escala);
+   }
+   if (c.version != resuelta.version) {
+-    if (!Copiar3D(resuelta, 0, 0, resuelta.ancho, resuelta.alto, c.imagen, 0, 0, nullptr, false, escala)) {
++    if (!Copiar3D(resuelta, 0, 0, ancho, alto, c.imagen, 0, 0, nullptr, false, escala)) {
+       return nullptr;
+     }
+-    OlvidarEstado();  // the copy bound its own target and shaders; the draw binds its pass again
++    if (ancho != resuelta.ancho || alto != resuelta.alto) ++recortes_escalados_;
+     c.version = resuelta.version;
+     ++c.imagen.version;
+   }
+@@ -406,7 +419,6 @@ const ImagenDk* RenderDk::ResueltaFija16(const ImagenDk& resuelta, uint32_t sign
+     if (!Copiar3D(resuelta, 0, 0, resuelta.ancho, resuelta.alto, c.imagen, 0, 0, modos)) {
+       return nullptr;
+     }
+-    OlvidarEstado();
+     c.version = resuelta.version;
+     ++c.imagen.version;
+   }
+@@ -435,7 +447,6 @@ const ImagenDk* RenderDk::ResueltaRecortada(const ImagenDk& resuelta, uint32_t a
+     if (!Copiar3D(resuelta, 0, 0, ancho, alto, c.imagen, 0, 0)) {
+       return nullptr;
+     }
+-    OlvidarEstado();  // the copy bound its own target and shaders; the draw binds its pass again
+     c.version = resuelta.version;
+     ++c.imagen.version;
+   }
+@@ -657,36 +668,41 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       // the raw stored scene 4x hot: the washed frames of mp3_078, the arithmetic of its dumps). The scaled copies
+       // themselves stay cached (ResueltaEscalada), so this only re-runs the exp arithmetic.
+       valido_hasta = fotograma_ ? fotograma_ - 1 : 0;
+-      // Read smaller than it is: its corner of the fetch's size (Dead Space 2's 320x180 blur levels live in
+-      // 640-wide textures; sampled whole, the final image came out in stretched vertical strips).
++      const int32_t exp_adjust = int32_t(f[3] << 13) >> 26;
++      const int8_t exp_previa = resuelta->exp_previo;
++      const int32_t exp_resto = exp_adjust - exp_previa;
++      const ImagenDk* escalada = nullptr;
++      // The old two-pass crop stores these floating-point texels back in their original format.
++      // Reading the same corner directly also keeps the crop's own (independent) exposure prediction.
+       if (!resuelta->profundidad && ancho_fetch <= resuelta->ancho && alto_fetch <= resuelta->alto &&
+           (ancho_fetch < resuelta->ancho || alto_fetch < resuelta->alto)) {
+-        if (const ImagenDk* recortada = ResueltaRecortada(*resuelta, ancho_fetch, alto_fetch)) {
+-          resuelta = recortada;
+-          // Looked at again on every draw: a resolve later in the frame must reach the copy.
+-          valido_hasta = fotograma_ ? fotograma_ - 1 : 0;
++        const auto fmt = resuelta->formato;
++        if (exp_resto && (fmt == DkImageFormat_RGBA16_Float || fmt == DkImageFormat_RGBA32_Float ||
++                          fmt == DkImageFormat_R32_Float || fmt == DkImageFormat_RG32_Float) &&
++            REXCVAR_GET(x360_fundir_recorte_hdr)) {
++          // A cropped view has entero16=false and inherits the source's exp_previo.
++          escalada = ResueltaEscalada(*resuelta, exp_resto, false, ancho_fetch, alto_fetch);
++        }
++        if (!escalada) {
++          if (const ImagenDk* recortada = ResueltaRecortada(*resuelta, ancho_fetch, alto_fetch)) resuelta = recortada;
+         }
+       }
+       // exp_adjust (dword 3 bits 13-18): the fetch scales by 2^exp_adjust. A 16-bit fixed-point fetch (k_16_16_16_16,
+       // k_16_16) of a resolve holds the 16-bit integers (v x 2^copy exp bias): read as integers (num_format, dword 3
+       // bit 0) they are taken as they are, as a fraction / 65535. Max Payne 3 reads its HDR scene, resolved with exp
+       // bias 11, as integers with exp_adjust -11 or -13. A scaled copy.
+-      const int32_t exp_adjust = int32_t(f[3] << 13) >> 26;
+-      const bool fraccion_16 = ((f[1] & 0x3F) == 26 || (f[1] & 0x3F) == 25) && !(f[3] & 0x1) && resuelta->entero16 &&
+-                               REXCVAR_GET(x360_resolve_16_fijo);
++      const bool fraccion_16 = !escalada && ((f[1] & 0x3F) == 26 || (f[1] & 0x3F) == 25) &&
++                               !(f[3] & 0x1) && resuelta->entero16 && REXCVAR_GET(x360_resolve_16_fijo);
+       // x360_resolve_exp_previsto: the resolve may have applied this fetch's exp_adjust already (exp_previo); only
+       // what is left is scaled, and the exp_adjust is remembered for the next resolve here.
+-      const int8_t exp_previa = resuelta->exp_previo;  // 0311: logged before the scaled copy replaces the image
+-      if (!resuelta->profundidad && !fraccion_16 && REXCVAR_GET(x360_resolve_exp_previsto)) {
++      if (!escalada && !resuelta->profundidad && !fraccion_16 && REXCVAR_GET(x360_resolve_exp_previsto)) {
+         resuelta->exp_leida = int8_t(exp_adjust);
+         resuelta->exp_leida_valida = true;
+       }
+-      const int32_t exp_resto = exp_adjust - exp_previa;
+-      const ImagenDk* escalada = nullptr;
+-      if ((exp_resto || fraccion_16) && !resuelta->profundidad) {
+-        escalada = ResueltaEscalada(*resuelta, exp_resto, fraccion_16);
+-        if (escalada) resuelta = escalada;
++      if (!escalada && (exp_resto || fraccion_16) && !resuelta->profundidad) {
++        escalada = ResueltaEscalada(*resuelta, exp_resto, fraccion_16, resuelta->ancho, resuelta->alto);
+       }
++      if (escalada) resuelta = escalada;
+       // 0311, x360_traza_fetch_escalado: the real scale each fetch of a resolved texture got, one line per distinct
+       // combination every ~10 s (the values can change from frame to frame: a resolve through another format view
+       // rewrites the same address with another baked exp_previo).

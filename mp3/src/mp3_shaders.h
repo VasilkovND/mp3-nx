@@ -31,8 +31,21 @@
 namespace rex::memory {
 class Memory;
 }
+namespace rex::x360 {
+class DestinosNativos;
+}
 
 namespace mp3::shaders {
+
+inline constexpr bool EsMaterialClub(uint64_t contenedor) {
+  // ped_skin[_blendshape] and ped[_blendshape], PS_DeferredPedTextured_NoDmg.
+  return contenedor == UINT64_C(0x9c6ed64620074c86) || contenedor == UINT64_C(0xbc66d82ea39ae40a) ||
+         contenedor == UINT64_C(0x8aaaf050049436d8) || contenedor == UINT64_C(0xa8e3fc00af043981);
+}
+
+// Container fingerprints for the verified inline XDK pair (tools/xdk_rect_shaders.py).
+inline constexpr uint64_t kXdkRectVs = UINT64_C(0x26f8a9f792531f18);
+inline constexpr uint64_t kXdkRectPs = UINT64_C(0x5a89d077acbd01f3);
 
 struct Estadisticas {
   uint64_t cargas = 0;          // IM_LOAD / IM_LOAD_IMMEDIATE of a shader
@@ -55,6 +68,7 @@ class Biblioteca {
 
   bool Cargar(const std::filesystem::path& archivo);
   bool cargada() const;
+  void PrecargarParaEscena(rex::x360::DestinosNativos& destinos) const;
 
   // The entry of an original container (the create hooks, before the call).
   const rex::x360::EntradaShader* PorContenedor(std::span<const uint8_t> contenedor) const;
@@ -66,6 +80,9 @@ class Biblioteca {
   // The ring's view of an IM_LOAD (fisica = its physical address) or an IM_LOAD_IMMEDIATE (fisica = 0), with the
   // microcode in host byte order. nullptr if no step identifies it. Ring thread.
   const rex::x360::EntradaShader* Identificar(bool vertices, uint32_t fisica, std::span<const uint32_t> microcodigo);
+
+  // The blood sprite's cheaper game-authored PS, or the supplied PS when no replacement is available.
+  const rex::x360::EntradaShader* PixelLigero(const rex::x360::EntradaShader* pixel) const;
 
   Estadisticas estadisticas() const;
 

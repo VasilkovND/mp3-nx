@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <rex/system/xmemory.h>
+#include <rex/x360/destinos.h>
 
 // xxHash reads with memcpy under GCC's strict aliasing (see shaders/mp3_shader_library.cpp).
 #undef XXH_FORCE_MEMORY_ACCESS
@@ -64,8 +65,27 @@ REXCVAR_DEFINE_BOOL(mp3_vs_por_parecido, true, "MP3",
                     "Un VS cargado que no coincide con ninguno de la biblioteca se toma por el mas parecido (menos "
                     "palabras distintas en total); false = el dibujo se salta");
 
+REXCVAR_DEFINE_BOOL(mp3_precarga_club, true, "MP3",
+                    "Al arrancar carga las entradas SPIR-V y DKSH mas usadas en la primera escena del club");
+
 namespace mp3::shaders {
 namespace {
+
+// Most expensive 14 PS and 6 VS in run105's first club frame traced on the GPU (2573).
+// Key by container so shader library rebuilds and reordered entries resolve the current SPIR-V.
+struct VarianteInicial {
+  uint64_t contenedor;
+  uint32_t especializacion, variante;
+};
+constexpr VarianteInicial kClub[] = {
+    {0xbc66d82ea39ae40aULL, 0, 0}, {0xa8e3fc00af043981ULL, 0, 0}, {0x06266ad4526a8661ULL, 0x40002, 0},
+    {0xcd65a5d28d03da8dULL, 0, 0}, {0xf308b740c358557fULL, 0, 0}, {0x89d782f06e8ed2d8ULL, 0, 0},
+    {0xee90aa0af5464797ULL, 0, 0}, {0xd40a9e2612e6d1d8ULL, 0, 0}, {0xd58a83c897dc0227ULL, 0, 0},
+    {0xc2c55d943b9edde2ULL, 0, 0}, {0x8d42760b0383c0d8ULL, 0x200, 0}, {0x0bec44bc7a86ba4cULL, 0x200, 0},
+    {0xfe226603f40e2533ULL, 0, 0}, {0x9e98e7d96e86e131ULL, 0x50202, 1}, {0x92e028bace203517ULL, 0, 0xBF},
+    {0xfe8dfbc8ed7eaff0ULL, 0, 0xBF}, {0x66f333d65d6cdcadULL, 0, 0xBF}, {0x1519eccc629dbf63ULL, 0, 0x1B},
+    {0x7689c4cf73661630ULL, 0, 0xBF}, {0xd442e527b2e6246cULL, 0, 0x1F},
+};
 
 using rex::x360::ElementoVertice;
 using rex::x360::EntradaShader;
@@ -306,6 +326,7 @@ void VolcarDesconocido(bool vertices, uint64_t huella, std::span<const uint32_t>
 struct Biblioteca::Datos {
   mp3lib::BibliotecaShaders biblioteca;
   std::vector<EntradaShader> entradas;
+  std::vector<std::pair<const EntradaShader*, VarianteInicial>> precarga;
   // CargarIndice: each entry's SPIR-V once read (Completar), and whether it was.
   std::vector<std::vector<uint32_t>> spirv_leido;
   std::vector<uint8_t> completa;
@@ -321,6 +342,7 @@ struct Biblioteca::Datos {
   std::unordered_set<uint64_t> direccionadas_;  // address-step matches already dumped (re-patches: see step 1)
   const EntradaShader* entrada_cd94_ = nullptr;  // mp3_tonemapas_cd94
   const EntradaShader* entrada_fxaa_ = nullptr;  // mp3_tonemapas_fxaa (la biseccion)
+  const EntradaShader* sangre_sin_luces_interiores = nullptr;
   // Step 0's table: the fingerprint of the microcode as each container holds it (the fetch words included) -> the
   // entries with it. The containers folded from shaders_unknown (mp3_parecidos) are the loads themselves, but the
   // steps below never reach them: the address step and the masked step's address preference hand the same skeleton's
@@ -401,6 +423,11 @@ bool Biblioteca::Cargar(const std::filesystem::path& archivo) {
     e.juego = &shaders[i];
     e.spirv = shaders[i].spirv;
     e.huella_contenedor = shaders[i].huella;
+    // Four declarations of spotGenColor/VS_ShadowmapGen with identical position math.
+    e.sombra_rigida = e.huella_contenedor == UINT64_C(0xde754638fc66a69b) ||
+                      e.huella_contenedor == UINT64_C(0x184cb155f5516f6a) ||
+                      e.huella_contenedor == UINT64_C(0x047db2ea91cf58e9) ||
+                      e.huella_contenedor == UINT64_C(0xacf40b96c0170df8);
     e.numero = i;
     uint64_t huella_codigo = 0;
     if (const char* motivo = Leer(shaders[i], e, huella_codigo)) {
@@ -413,11 +440,34 @@ bool Biblioteca::Cargar(const std::filesystem::path& archivo) {
   }
   d.spirv_leido.assign(d.entradas.size(), {});
   d.completa.assign(d.entradas.size(), d.por_demanda ? 0 : 1);
+  d.sangre_sin_luces_interiores = nullptr;
   for (uint32_t i = 0; i < d.entradas.size(); ++i) {
     const EntradaShader& e = d.entradas[i];
-    d.candidatos[{e.vertices, uint32_t(e.microcodigo.size())}].push_back(i);
+    if (!e.vertices && e.huella_contenedor == UINT64_C(0x63887d7699cfdae5)) {
+      Completar(&e);
+      if (!e.spirv.empty()) d.sangre_sin_luces_interiores = &e;
+    }
+    // Short, built-in D3D programs are identified by their exact ring code.
+    // They must not be chosen as approximate siblings for another program.
+    if (e.huella_contenedor != kXdkRectVs && e.huella_contenedor != kXdkRectPs) {
+      d.candidatos[{e.vertices, uint32_t(e.microcodigo.size())}].push_back(i);
+    }
     d.por_shader[e.juego] = i;
     d.por_codigo[huellas_codigo[i]].push_back(&e);
+  }
+  d.precarga.clear();
+  if (REXCVAR_GET(mp3_precarga_club)) {
+    for (const auto& v : kClub) {
+      const auto it = std::lower_bound(d.entradas.begin(), d.entradas.end(), v.contenedor,
+          [](const EntradaShader& e, uint64_t h) { return e.huella_contenedor < h; });
+      if (it == d.entradas.end() || it->huella_contenedor != v.contenedor) continue;
+      Completar(&*it);
+      if (!it->spirv.empty()) {
+        d.precarga.emplace_back(&*it, v);
+      } else {
+        d.completa[size_t(it - d.entradas.begin())] = 0;  // retry a failed prefetch when the game requests it
+      }
+    }
   }
   d.cargada = !d.entradas.empty();
   const size_t vs = std::count_if(d.entradas.begin(), d.entradas.end(), [](const auto& e) { return e.vertices; });
@@ -428,6 +478,23 @@ bool Biblioteca::Cargar(const std::filesystem::path& archivo) {
               d.por_demanda ? "index only (SPIR-V read from the card when first used)" : "all in memory",
               double(fin - inicio) / 1e9);
   return d.cargada;
+}
+
+void Biblioteca::PrecargarParaEscena(rex::x360::DestinosNativos& destinos) const {
+  if (datos_->precarga.empty()) return;
+  const auto inicio = std::chrono::steady_clock::now();
+  size_t encontrados = 0, variantes = 0;
+  for (const auto& [entrada, v] : datos_->precarga) {
+    encontrados += destinos.PrecargarShader(*entrada, v.especializacion, v.variante);
+    ++variantes;
+    if (EsMaterialClub(v.contenedor)) {
+      encontrados += destinos.PrecargarShader(*entrada, v.especializacion | (1u << 21), v.variante);
+      ++variantes;
+    }
+  }
+  const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inicio).count();
+  REXLOG_INFO("[shaders] club startup prewarm: {} modules, {}/{} DKSH variants ready in {:.1f} ms",
+              datos_->precarga.size(), encontrados, variantes, ms);
 }
 
 void Biblioteca::Completar(const EntradaShader* entrada) const {
@@ -455,6 +522,15 @@ void Biblioteca::Completar(const EntradaShader* entrada) const {
                 double(d.leidas_ns) / 1e6 / double(d.leidas));
   }
   d.completa[i] = 1;
+}
+
+const EntradaShader* Biblioteca::PixelLigero(const EntradaShader* pixel) const {
+  // rmptfx_litsprite_blood/PS_DrawSoft_with_NormalMaps_SkipInteriorLights keeps s0/s1/s12,
+  // gSuperAlpha and the original soft depth fade. PS_DrawSoft_Simple changes the output alpha.
+  if (pixel && pixel->huella_contenedor == UINT64_C(0xee8fc738acb3f57d) && datos_->sangre_sin_luces_interiores) {
+    return datos_->sangre_sin_luces_interiores;
+  }
+  return pixel;
 }
 
 const EntradaShader* Biblioteca::PorContenedor(std::span<const uint8_t> contenedor) const {

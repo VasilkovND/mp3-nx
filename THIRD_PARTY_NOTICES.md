@@ -7,6 +7,7 @@ apply to their code and to the parts of this repository derived from it.
 
 | Project | Used for | License |
 |---|---|---|
+| [gtav-nx / gtav-recomp](https://github.com/LoLrD/gtav-nx/blob/91b3c73361fc79ed7c2c49ae819dafddf59166fd/gtav/src/native/shaders/native_rectlist.hlsl) | Reference for the post-transform rectangle geometry stage in `mp3/src/rect_list.geom` | GPL-3.0 |
 | gta4-nx by VasilkovND (GTA IV on the same stack, the same RAGE engine) | The whole starting tree: `mp3/` is its `gta4/` renamed (sources, tools, `sdk-patches/0001-0093`, host patch, renderer and kernel fixes), `shaders/`, `tools/switch/` | GPL-3.0 (this repository), BSD-3-Clause (SDK changes), MIT (translator changes) |
 | [rexglue-sdk-nx](https://github.com/nx-mod/rexglue-sdk-nx) by nx-mod | The SDK submodule (`sdk/`): the Switch fork of ReXGlue, and its Halo 3 port's ring reader, which `mp3/src/mp3_gpu.cpp` started from (via ds2-nx) | BSD-3-Clause (`sdk/LICENSE`) |
 | [ds2-nx](https://github.com/VasilkovND/ds2-nx) by VasilkovND | The Dead Space 2 port this one follows: `mp3/src`, `mp3/tools`, `mp3/sdk-patches/0001-0006` and `shaders/` started as its files (through the Dante's Inferno port, which added `sdk-patches/0007-0008`, `tools/match_funcs.py` and `tools/fuzzy_find.py`) | GPL-3.0 (this repository), BSD-3-Clause (SDK changes), MIT (translator changes) |

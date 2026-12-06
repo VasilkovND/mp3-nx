@@ -1,0 +1,587 @@
+diff --git a/include/rex/x360/deko/perfil_lento.h b/include/rex/x360/deko/perfil_lento.h
+new file mode 100644
+index 0000000..826966f
+--- /dev/null
++++ b/include/rex/x360/deko/perfil_lento.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::x360 {
++
++// Called once per presented frame. Only uninstrumented intervals qualify; reporting to SD
++// and timestamping a frame can themselves slow down the next swap.
++struct DetectorPerfilLento {
++  enum class Muestra { Ninguna, Primera, Segunda };
++  static constexpr uint32_t kDibujosEscena = 32;
++  static constexpr uint64_t kPausaNs = 15'000'000'000ull;
++  uint32_t consecutivos = 0, ventana = 0;
++  uint64_t proxima_ns = 0;
++
++  Muestra Observar(uint64_t ahora, uint64_t intervalo, uint32_t dibujos_escena, int32_t umbral_ms,
++                   bool perturbado, bool libre) {
++    if (umbral_ms <= 0) {
++      *this = {};
++      return Muestra::Ninguna;
++    }
++    const bool lento = !perturbado && dibujos_escena >= kDibujosEscena &&
++                       intervalo > uint64_t(umbral_ms) * 1'000'000;
++    if (ventana) {
++      --ventana;
++      if (lento && libre) {
++        ventana = 0;
++        return Muestra::Segunda;
++      }
++    } else if (ahora >= proxima_ns && lento) {
++      if (consecutivos < 3) ++consecutivos;
++      if (consecutivos == 3 && libre) {
++        consecutivos = 0;
++        ventana = 6;  // A second nearby sample if the fence is ready and the scene is still slow.
++        proxima_ns = ahora + kPausaNs;
++        return Muestra::Primera;
++      }
++    } else {
++      consecutivos = 0;
++    }
++    return Muestra::Ninguna;
++  }
++};
++
++}  // namespace rex::x360
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 8eba0b1..44d4042 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -39,6 +39,7 @@
+ #include <vector>
+ 
+ #include <rex/ui/deko3d/cache_dksh.h>
++#include <rex/x360/deko/perfil_lento.h>
+ #include <rex/x360/deko/geometria.h>
+ #include <rex/ui/deko3d/nucleo.h>
+ #include <rex/x360/destinos.h>
+@@ -99,6 +100,7 @@ struct ImagenDk {
+   mutable int8_t exp_leida = 0;
+   mutable bool exp_leida_valida = false;
+   uint64_t escritura_color = 0;  // modifications of the physical image used by full color resolves
++  EscriturasResolve escrituras_resolve{};
+   uint64_t serie = 0;  // unique per creation: the key of its descriptors
+   uint64_t version = 0;  // resolved textures: goes up every time a resolve writes it (the cubemaps' faces)
+   // Render targets only, and they stay with the target when its image is swapped (IntercambiarImagenes):
+@@ -303,11 +305,14 @@ class RenderDk final : public DestinosNativos {
+                 uint32_t dx, uint32_t dy, const int32_t* modos_signo = nullptr, bool limitar_7e3 = false,
+                 float escala = 1.0f,  // 2^copy_dest_exp_bias (RB_COPY_DEST_INFO bits 16-21)
+                 bool solo_finito = false,   // limitar_7e3 without the 31.875 ceiling (k_32_FLOAT)
+-                bool reducir2x2 = false);   // each destination texel the average of 2x2 source texels (x0, y0 halved)
++                bool reducir2x2 = false,   // each destination texel the average of 2x2 source texels (x0, y0 halved)
++                FilasResolve recorte = {});  // proven dirty rows for a complete one-to-one color resolve
+   ImagenDk* EdramVistaReducible(const ImagenDk& vista, uint32_t filas);
+   bool rop_sin_barrera_ = true;
+   uint64_t foco_probados_ = 0, foco_descartados_ = 0, resolves_reusados_ = 0;
+   std::array<uint64_t, 6> resolve_motivos_{};
++  uint64_t parejas_resolve_escritas_ = 0, parejas_resolve_locales_ = 0;
++  uint64_t resolves_parciales_ = 0, pixeles_parciales_ = 0, pixeles_resolve_ahorrados_ = 0;
+   uint64_t bytes_hdr_ahorrados_ = 0;
+   uint64_t epoch_resolve_ = 0;  // transfers and untracked/deferred writers
+   uint32_t diag_swaps_ = 0;  // x360_diag_swaps
+@@ -1062,6 +1067,22 @@ class RenderDk final : public DestinosNativos {
+   DkGpuAddr perfil_gpu_ = 0;
+   bool perfilando_ = false, perfil_pendiente_ = false;
+   uint64_t perfil_fotograma_ = 0, perfil_trabajo_ = 0, perfil_ns_ = 0;
++  DetectorPerfilLento detector_perfil_;
++  DetectorPerfilLento::Muestra perfil_muestra_ = DetectorPerfilLento::Muestra::Ninguna;
++  uint32_t perfil_dibujos_escena_ = 0;
++  bool perfil_informado_ = false, perfil_base_valida_ = false;
++  uint64_t perfil_ns_envio_ = 0;
++  struct ContadoresPerfil {
++    std::array<uint64_t, 6> etapas{};
++    uint64_t espera = 0, envio = 0, subidas = 0, bytes = 0, directas = 0, rellenos = 0, dibujos = 0;
++  } perfil_base_;
++  struct FotogramaPerfil {
++    uint64_t id = 0, intervalo = 0;
++    uint32_t escena = 0;
++    ContadoresPerfil cpu;
++  } perfil_medido_;
++  // The actual slow intervals preceding the instrumented frame, retained until its GPU fence signals.
++  std::array<FotogramaPerfil, 3> perfil_historial_{}, perfil_desencadenantes_{};
+   // The profiled frame's copies one by one (resolves, EDRAM transfers, restores): each from its start to the next copy
+   // or category mark, so it holds its barrier and the copy. Their timestamps follow the draws' in perfil_bloque_.
+   struct CopiaPerfil {
+@@ -1080,7 +1101,8 @@ class RenderDk final : public DestinosNativos {
+   void PerfilCopia(const char* tipo, const ImagenDk* origen, const ImagenDk* destino, uint32_t ancho, uint32_t alto,
+                    uint32_t origen_y = 0, uint32_t destino_y = 0);
+   void CerrarPerfilCopia();
+-  void PerfilAlCambiarDeFotograma();
++  ContadoresPerfil ContadoresDelPerfil() const;
++  void PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo);
+   void InformeDelPerfil();
+   void InformeCopiasDelPerfil();
+   // The previous draw's textures (Dibujar reuses them when the pixel shader and its samplers' fetch words match).
+diff --git a/include/rex/x360/deko/resolve_color.h b/include/rex/x360/deko/resolve_color.h
+index 32ff866..4b7ab52 100644
+--- a/include/rex/x360/deko/resolve_color.h
++++ b/include/rex/x360/deko/resolve_color.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <algorithm>
+ #include <cstdint>
+ 
+ namespace rex::x360 {
+@@ -14,4 +15,39 @@ struct FirmaResolve {
+   bool operator==(const FirmaResolve&) const = default;
+ };
+ 
++struct FilasResolve {
++  uint32_t desde = 0, hasta = 0;  // half-open, in physical image rows
++};
++
++// Union of the scissors of consecutive writes since a completed copy. A writer that
++// only increments escritura_color breaks the chain, including between two known writes.
++struct EscriturasResolve {
++  uint64_t base = 0, ultima = 0;
++  FilasResolve filas{};
++
++  void Reiniciar(uint64_t revision) {
++    base = ultima = revision;
++    filas = {};
++  }
++
++  void Anotar(uint64_t revision, uint32_t desde, uint32_t hasta) {
++    if (revision != ultima + 1) Reiniciar(revision - 1);
++    filas.desde = ultima == base ? desde : std::min(filas.desde, desde);
++    filas.hasta = std::max(filas.hasta, hasta);
++    ultima = revision;
++  }
++
++  FilasResolve Recorte(const FirmaResolve& anterior, FirmaResolve actual, uint32_t alto) const {
++    // A previous output with another conversion, physical image, work slot, transfer
++    // epoch or destination revision gives no guarantee about the rows we would keep.
++    if (!anterior.serie_origen || actual.serie_origen == actual.serie_destino ||
++        actual.reducir2x2 || anterior.escritura_origen != base || actual.escritura_origen != ultima ||
++        ultima <= base || filas.desde >= alto) return {};
++    actual.escritura_origen = anterior.escritura_origen;
++    if (!(anterior == actual)) return {};
++    const uint32_t hasta = std::min(filas.hasta, alto);
++    return filas.desde < hasta && hasta - filas.desde < alto ? FilasResolve{filas.desde, hasta} : FilasResolve{};
++  }
++};
++
+ }  // namespace rex::x360
+diff --git a/include/rex/x360/peticion.h b/include/rex/x360/peticion.h
+index cceceb9..8315ac5 100644
+--- a/include/rex/x360/peticion.h
++++ b/include/rex/x360/peticion.h
+@@ -65,6 +65,7 @@ struct PeticionDibujo {
+   // kVeg* flags (nfsmw_nativo_ganchos.h) of the record the draw comes with; 0 = no verdict from the game
+   // (nfsmw_d3d_vegetacion_juego).
+   uint16_t vegetacion_juego = 0;
++  uint32_t especializacion_ps = 0;  // title-specific pixel specialization bits
+ };
+ 
+ struct EstadisticasDibujos {
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index cf8ae69..d49209a 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -11,6 +11,7 @@
+ #include <rex/cvar.h>
+ #include <rex/math.h>
+ #include <rex/filesystem.h>
++#include <rex/filesystem/devices/host_path_file.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
+@@ -104,7 +105,7 @@ REXCVAR_DEFINE_BOOL(x360_resolver_color_sin_copia, false, "X360",
+                     "Un resolve de color de un destino entero (desde la fila 0, todo su ancho, sin conversion) da a la "
+                     "textura la imagen del destino en vez de copiar sus pixeles (la textura ve sus primeras filas) y el "
+                     "destino recibe otra; si el juego vuelve a dibujar en el sin borrarlo, se le devuelve el contenido");
+-REXCVAR_DEFINE_BOOL(x360_reusar_resolve, true, "X360", "Reusa un resolve completo si ninguna de las dos imagenes ha cambiado");
++REXCVAR_DEFINE_BOOL(x360_reusar_resolve, true, "X360", "Reusa un resolve completo o copia las filas modificadas de su origen");
+ REXCVAR_DEFINE_BOOL(x360_resolver_color_al_borrar, true, "X360",
+                     "Entrega una imagen de color sin compresion al resolve que tambien borra su origen; "
+                     "copia normalmente si quedan filas vivas, si se lee de vuelta o si cambia el formato");
+@@ -173,6 +174,10 @@ REXCVAR_DEFINE_INT32(nfsmw_dk_perfil_gpu_s, 120, "NFSMW",
+                      "deko3d: cada cuantos segundos se mide un fotograma dibujo a dibujo en la GPU (una marca de tiempo "
+                      "antes y despues de cada dibujo; ese fotograma va algo mas lento) para el informe de pases y "
+                      "shaders mas caros. 0 = nunca");
++REXCVAR_DEFINE_INT32(x360_perfil_lento_ms, 0, "X360",
++                     "Perfila la GPU tras tres fotogramas de escena consecutivos por encima de este umbral en ms. "
++                     "Hasta dos muestras por episodio, con 15 s de pausa. 0 = solo el perfil periodico")
++    .range(0, 1000);
+ REXCVAR_DEFINE_BOOL(nfsmw_dk_perfil_barrera, true, "NFSMW",
+                     "deko3d: en el fotograma medido, el primer dibujo de cada pase se mide despues de que la GPU acabe "
+                     "todo lo anterior (una barrera completa), para no contarle trabajo ajeno (copias, borrados, esperas)");
+@@ -593,13 +598,7 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memori
+   oclusion_bloque_ = nucleo_.CrearBloqueLectura(kParesOclusion * 32, "consultas de oclusion");
+   oclusion_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(oclusion_bloque_));
+   oclusion_gpu_ = dkMemBlockGetGpuAddr(oclusion_bloque_);
+-  if (REXCVAR_GET(nfsmw_dk_perfil_gpu_s) > 0) {
+-    perfil_bloque_ = nucleo_.CrearBloqueLectura((kMarcasPerfil + kCopiasPerfil) * 32, "perfil de la GPU por dibujo");
+-    perfil_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(perfil_bloque_));
+-    perfil_gpu_ = dkMemBlockGetGpuAddr(perfil_bloque_);
+-    perfil_marcas_.reserve(kMarcasPerfil);
+-    perfil_ns_ = deko::AhoraNs();
+-  }
++  perfil_ns_ = deko::AhoraNs();
+   rampa_gamma_ = REXCVAR_GET(nfsmw_nativo_rampa_gamma);
+   for (uint32_t i = 0; i < 256; ++i) {
+     const uint16_t v = uint16_t((i * 1023 + 127) / 255);
+@@ -752,7 +751,9 @@ void RenderDk::CerrarTrabajo() {
+     transferencia_sin_barrera_ = false;
+   }
+   MarcarGpu(kGpuFin);
++  const uint64_t inicio_envio = perfil_base_valida_ ? deko::AhoraNs() : 0;
+   nucleo_.TerminarTrabajo();
++  if (inicio_envio) perfil_ns_envio_ += deko::AhoraNs() - inicio_envio;
+ }
+ 
+ void RenderDk::MarcarGpu(uint32_t categoria) {
+@@ -915,7 +916,8 @@ void RenderDk::AntesDe3D() {
+ 
+ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto,
+                         ImagenDk& destino, uint32_t dx, uint32_t dy, const int32_t* modos_signo, bool limitar_7e3,
+-                        float escala, bool solo_finito, bool reducir2x2) {
++                        float escala, bool solo_finito, bool reducir2x2, FilasResolve recorte) {
++  const uint64_t trabajo_inicial = trabajo_, epoch_inicial = epoch_resolve_;
+   const bool z = destino.profundidad;
+   limitar_7e3 = limitar_7e3 && !z && !modos_signo && fs_copia_7e3_valido_;
+   if (!vs_salida_valido_ || !(z ? fs_copia_profundidad_valido_ : fs_copia_color_valido_) ||
+@@ -949,6 +951,17 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+     std::memcpy(ubo.cpu + 32, escalas, sizeof(escalas));
+   }
+   const uint32_t ranura = VistaDe(origen, 0x688, z ? 0 /* RRRR */ : 0x688);
++  // Preparing the command can emit a deferred sky or roll over the upload ring.
++  // Keep the full rectangle if either invalidated the proof made by Copiar.
++  if (recorte.hasta && ranura && trabajo_ == trabajo_inicial && epoch_resolve_ == epoch_inicial) {
++    const uint32_t filas = recorte.hasta - recorte.desde;
++    ++resolves_parciales_;
++    pixeles_parciales_ += uint64_t(ancho) * filas;
++    pixeles_resolve_ahorrados_ += uint64_t(ancho) * (alto - filas);
++    y0 += recorte.desde;
++    dy += recorte.desde;  // the source-to-destination offset in the shader stays identical
++    alto = filas;
++  }
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+   PerfilCopia(z ? "3D profundidad" : modos_signo ? "3D con signo" : "3D color", &origen, &destino, ancho, alto, y0, dy);
+@@ -1023,7 +1036,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   if (!directa) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+-  ++destino.escritura_color;
++  destino.escrituras_resolve.Anotar(++destino.escritura_color, dy, dy + alto);
+   ++copias_3d_;
+   copias_directas_ += directa;
+   copia3d_pendiente_ = true;
+@@ -1906,11 +1919,12 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // A k_32_FLOAT one kept to real values (x360_f14_sanear) goes through the 3D engine's clamp even when it is read
+         // back: GTA IV's luminance chain is mostly such small resolves (80x45 down to the 8x1 exposure).
+         const bool sanear_f14 = formato_color == 14 && REXCVAR_GET(x360_f14_sanear);
++        ImagenDk& fuente = reducida ? *reducida : *destino_render;
+         const bool cacheable = !encoger && !se_lee && !capa && !a_frontal &&
+             !x0 && !y0 && !dx && !dy && ancho == resuelta->imagen.ancho && alto == resuelta->imagen.alto &&
+-            REXCVAR_GET(x360_reusar_resolve);
++            REXCVAR_GET(x360_reusar_resolve) && fuente.serie != resuelta->imagen.serie &&
++            VistaDe(fuente, 0x688, 0x688) != 0;  // the empty fallback descriptor cannot certify a copy
+         auto firma = [&]() -> FirmaResolve {
+-          const ImagenDk& fuente = reducida ? *reducida : *destino_render;
+           return {trabajo_, epoch_resolve_, fuente.serie, fuente.escritura_color,
+                   resuelta->imagen.serie, resuelta->imagen.escritura_color, resuelta->imagen.version,
+                   formato_color, escala_8bits, sanear_f14, reducida != nullptr};
+@@ -1919,6 +1933,13 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         const auto actual = firma();
+         const auto& anterior = resuelta->ultima_copia;
+         const bool repetir = cacheable && anterior == actual;
++        const FilasResolve recorte = cacheable && !repetir ? fuente.escrituras_resolve.Recorte(anterior, actual, alto)
++                                                            : FilasResolve{};
++        if (cacheable && anterior.serie_origen == actual.serie_origen && anterior.serie_destino == actual.serie_destino &&
++            anterior.escritura_origen != actual.escritura_origen) {
++          ++parejas_resolve_escritas_;
++          if (anterior.trabajo == actual.trabajo && anterior.epoch == actual.epoch) ++parejas_resolve_locales_;
++        }
+         if (!repetir) {
+           const unsigned motivo = !cacheable ? 0 : !anterior.serie_origen ? 1 :
+               anterior.serie_origen != actual.serie_origen || anterior.escritura_origen != actual.escritura_origen ? 2 :
+@@ -1931,7 +1952,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+           escalada_3d = true;
+           ++resolves_reusados_;
+         } else if (encoger || (se_lee && escala_exp == 1.0f && !sanear_f14) ||
+-            !(escalada_3d = Copiar3D(reducida ? *reducida : *destino_render, uint32_t(x0), uint32_t(y0), ancho, alto,
++            !(escalada_3d = Copiar3D(fuente, uint32_t(x0), uint32_t(y0), ancho, alto,
+                                      resuelta->imagen, dx, dy, nullptr,
+                                      formato_color == 3 || formato_color == 12 ||
+                                          (formato_color == 14 && REXCVAR_GET(x360_f14_sanear)),
+@@ -1939,7 +1960,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+                       // k_32_FLOAT: only NaN, infinities and negatives out. Capped at 7e3's 31.875 (run39), a bright
+                       // scene's luminance (up to 63 and more) read low, the exposure came out too high and the frame
+                       // bleached.
+-                      formato_color == 14, reducida != nullptr))) {
++                      formato_color == 14, reducida != nullptr, recorte))) {
+           MarcarGpu(kGpuCopias);
+           PerfilCopia(encoger ? "motor de copias encogida" : "motor de copias", destino_render, &resuelta->imagen,
+                       ancho, alto);
+@@ -1957,6 +1978,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         resuelta->ultima_escritura = ++secuencia_resueltas_;
+         ++resuelta->imagen.version;
+         resuelta->ultima_copia = cacheable && escalada_3d ? firma() : FirmaResolve{};
++        if (cacheable && escalada_3d) fuente.escrituras_resolve.Reiniciar(fuente.escritura_color);
+         resuelta->imagen.exp_previo = int8_t(escalada_3d ? exp_previo : 0);
+         resuelta->imagen.entero16 =
+             (formato_destino == 25 || formato_destino == 26) && (formato_color == 3 || formato_color == 12);
+@@ -2148,7 +2170,7 @@ void RenderDk::BorrarFilas(ImagenDk& destino, uint32_t i, uint32_t desde, uint32
+     // The clear also sets the ZCULL data of the bound depth (deko3d).
+     dkCmdBufClearDepthStencil(cmd, !destino.borrado_solo_estencil, destino.borrado_z, 0xFF, destino.borrado_estencil);
+   } else {
+-    ++destino.escritura_color;
++    destino.escrituras_resolve.Anotar(++destino.escritura_color, desde, hasta);
+     const float* c = destino.borrado_color;
+     dkCmdBufClearColorFloat(cmd, i, DkColorMask_RGBA, c[0], c[1], c[2], c[3]);
+   }
+@@ -3241,16 +3263,14 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
+     CerrarTrabajo();
+   }
+   ++fotograma_;
+-  if (const uint64_t ahora = deko::AhoraNs(); fotograma_previo_ns_) {
+-    if (intervalos_us_.size() < 4096) {
+-      intervalos_us_.push_back(uint32_t(std::min<uint64_t>((ahora - fotograma_previo_ns_) / 1000, UINT32_MAX)));
+-    }
+-    fotograma_previo_ns_ = ahora;
+-  } else {
+-    fotograma_previo_ns_ = ahora;
++  const uint64_t fin = deko::AhoraNs();
++  const uint64_t intervalo = fotograma_previo_ns_ ? fin - fotograma_previo_ns_ : 0;
++  if (fotograma_previo_ns_ && intervalos_us_.size() < 4096) {
++    intervalos_us_.push_back(uint32_t(std::min<uint64_t>(intervalo / 1000, UINT32_MAX)));
+   }
++  fotograma_previo_ns_ = fin;
+   geometria_.NuevoFotograma(fotograma_);
+-  PerfilAlCambiarDeFotograma();
++  PerfilAlCambiarDeFotograma(fin, intervalo);
+   if (pintado) {
+     ++presentados_;
+   }
+@@ -3483,6 +3503,10 @@ void RenderDk::InformePeriodico() {
+                "destino escrito o cambiado {}, transferencia o trabajo {}, conversion {}",
+                resolve_motivos_[0], resolve_motivos_[1], resolve_motivos_[2], resolve_motivos_[3],
+                resolve_motivos_[4], resolve_motivos_[5]);
++  X360_INFORME("[deko3d] resolves parciales (total): {} copias, {} pixeles copiados, {} pixeles ahorrados; "
++               "{} pares con origen modificado, {} en el mismo trabajo y epoch",
++               resolves_parciales_, pixeles_parciales_, pixeles_resolve_ahorrados_,
++               parejas_resolve_escritas_, parejas_resolve_locales_);
+   X360_INFORME("[deko3d] acumulado: focos {} mallas probadas, {} descartadas; {} resolves completos reusados",
+                foco_probados_, foco_descartados_, resolves_reusados_);
+   X360_INFORME(
+@@ -3536,38 +3560,92 @@ void RenderDk::InformePeriodico() {
+ 
+ // ---- The GPU profile by draw (nfsmw_dk_perfil_gpu_s)
+ 
+-void RenderDk::PerfilAlCambiarDeFotograma() {
++RenderDk::ContadoresPerfil RenderDk::ContadoresDelPerfil() const {
++  const auto io = rex::filesystem::LeerEstadisticasVentana();
++  return {ns_etapas_, nucleo_.NsEsperandoValla(), perfil_ns_envio_, texturas_subidas_, bytes_subidos_,
++          io.directas, io.rellenos, dibujados_};
++}
++
++void RenderDk::PerfilAlCambiarDeFotograma(uint64_t ahora, uint64_t intervalo) {
++  const int32_t umbral = REXCVAR_GET(x360_perfil_lento_ms);
++  const int32_t periodo = REXCVAR_GET(nfsmw_dk_perfil_gpu_s);
++  const uint32_t escena = perfil_dibujos_escena_;
++  perfil_dibujos_escena_ = 0;
+   if (!perfil_bloque_) {
+-    return;
+-  }
++    if (umbral <= 0 && periodo <= 0) return;
++    perfil_bloque_ = nucleo_.CrearBloqueLectura((kMarcasPerfil + kCopiasPerfil) * 32, "perfil de la GPU por dibujo");
++    perfil_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(perfil_bloque_));
++    perfil_gpu_ = dkMemBlockGetGpuAddr(perfil_bloque_);
++    perfil_marcas_.reserve(kMarcasPerfil);
++    perfil_copias_.reserve(kCopiasPerfil);
++  }
++  const bool perturbado = perfilando_ || perfil_informado_ || !perfil_base_valida_;
++  perfil_informado_ = false;
++  if (umbral > 0 || perfilando_) {
++    const ContadoresPerfil fin = ContadoresDelPerfil();
++    FotogramaPerfil& f = perfil_historial_[(fotograma_ - 1) % 3];
++    f = {fotograma_ - 1, intervalo, escena, fin};
++    for (size_t i = 0; i < fin.etapas.size(); ++i) f.cpu.etapas[i] -= perfil_base_.etapas[i];
++    f.cpu.espera -= perfil_base_.espera;
++    f.cpu.envio -= perfil_base_.envio;
++    f.cpu.subidas -= perfil_base_.subidas;
++    f.cpu.bytes -= perfil_base_.bytes;
++    f.cpu.directas -= perfil_base_.directas;
++    f.cpu.rellenos -= perfil_base_.rellenos;
++    f.cpu.dibujos -= perfil_base_.dibujos;
++    perfil_base_ = fin;
++    if (perfilando_) perfil_medido_ = f;
++  }
++  perfil_base_valida_ = umbral > 0;
+   if (perfilando_) {
+-    // The profiled frame ended: its works are read once the GPU has done them.
+     perfilando_ = false;
+     CerrarPerfilCopia();
+-    perfil_pendiente_ = !perfil_marcas_.empty() || !perfil_copias_.empty();
++    perfil_pendiente_ = true;
+   }
+   if (perfil_pendiente_) {
+-    // Its last work is submitted (the frame closed it); its fence then is its own. Not while it is still the one
+-    // being recorded.
+-    if ((nucleo_.TrabajoAbierto() && perfil_trabajo_ == trabajo_) || !nucleo_.TrabajoTerminado(perfil_trabajo_)) {
+-      return;
++    const bool sin_marcas = perfil_marcas_.empty() && perfil_copias_.empty();
++    if (sin_marcas || (!(nucleo_.TrabajoAbierto() && perfil_trabajo_ == trabajo_) &&
++                       nucleo_.TrabajoTerminado(perfil_trabajo_))) {
++      InformeDelPerfil();
++      perfil_pendiente_ = false;
++      perfil_informado_ = true;  // leave the report's SD logging out of the next capture
+     }
+-    InformeDelPerfil();
+-    perfil_pendiente_ = false;
+-    perfil_marcas_.clear();
+-    perfil_copias_.clear();
+-  }
+-  const uint64_t ahora = deko::AhoraNs();
+-  if (ahora - perfil_ns_ >= uint64_t(REXCVAR_GET(nfsmw_dk_perfil_gpu_s)) * 1'000'000'000ull) {
+-    perfil_ns_ = ahora;
+-    perfilando_ = true;
+-    perfil_fotograma_ = fotograma_;
+-    perfil_marcas_.clear();
+-    perfil_copias_.clear();
+   }
++  const bool libre = !perfil_pendiente_ && !perfil_informado_;
++  const auto muestra = detector_perfil_.Observar(ahora, intervalo, escena, umbral, perturbado, libre);
++  const bool periodico = periodo > 0 && ahora - perfil_ns_ >= uint64_t(periodo) * 1'000'000'000ull;
++  if (!libre || (muestra == DetectorPerfilLento::Muestra::Ninguna && (!periodico || detector_perfil_.ventana))) return;
++  if (muestra == DetectorPerfilLento::Muestra::Primera) {
++    for (size_t i = 0; i < 3; ++i) perfil_desencadenantes_[i] = perfil_historial_[(fotograma_ - 3 + i) % 3];
++  }
++  if (!perfil_base_valida_) perfil_base_ = ContadoresDelPerfil();
++  perfil_base_valida_ = true;
++  if (periodico) perfil_ns_ = ahora;
++  perfil_muestra_ = muestra;
++  perfil_fotograma_ = fotograma_;
++  perfil_marcas_.clear();
++  perfil_copias_.clear();
++  perfilando_ = true;
+ }
+ 
+ void RenderDk::InformeDelPerfil() {
++  auto cpu = [](const FotogramaPerfil& f, const char* motivo) {
++    const auto& c = f.cpu;
++    REXLOG_INFO("[deko3d] perfil CPU del fotograma {} ({}): intervalo {:.2f} ms, {} dibujos ({} escena con Z); "
++                "anillo ms: preparar {:.2f}, texturas {:.2f}, estado {:.2f}, vertices {:.2f}, indices {:.2f}, "
++                "constantes y dibujo {:.2f}, espera GPU {:.2f}; enviando a la cola {:.2f} ms (puede solaparse con "
++                "las etapas); texturas subidas {} ({} B); "
++                "IO global: {} lecturas directas, {} rellenos de ventana",
++                f.id, motivo, f.intervalo / 1e6, c.dibujos, f.escena, c.etapas[0] / 1e6, c.etapas[1] / 1e6,
++                c.etapas[2] / 1e6, c.etapas[3] / 1e6, c.etapas[4] / 1e6, c.etapas[5] / 1e6,
++                c.espera / 1e6, c.envio / 1e6, c.subidas, c.bytes, c.directas, c.rellenos);
++  };
++  if (perfil_muestra_ == DetectorPerfilLento::Muestra::Primera) {
++    for (const auto& f : perfil_desencadenantes_) cpu(f, "disparo sin instrumentar");
++  }
++  cpu(perfil_medido_, perfil_muestra_ == DetectorPerfilLento::Muestra::Primera ? "lento 1" :
++                      perfil_muestra_ == DetectorPerfilLento::Muestra::Segunda ? "lento 2" : "periodico");
++  if (perfil_marcas_.empty() && perfil_copias_.empty()) return;
+   dkMemBlockFlushCpuCache(perfil_bloque_, 0, (kMarcasPerfil + kCopiasPerfil) * 32);
+   static constexpr const char* kCategorias[kGpuCategorias] = {"otros",   "sombras", "escena",  "reflejo",
+                                                               "320",     "menores", "copias",  "borrados",
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index c9f5cf1..00b517a 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1310,7 +1310,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   if (const int32_t cada = REXCVAR_GET(nfsmw_dk_envio_parcial);
+       cada > 0 && ++dibujos_sin_envio_ >= uint32_t(cada) && nucleo_.TrabajoAbierto()) {
+     dibujos_sin_envio_ = 0;
++    const uint64_t inicio_envio = perfil_base_valida_ ? deko::AhoraNs() : 0;
+     nucleo_.EnviarParcial();
++    if (inicio_envio) perfil_ns_envio_ += deko::AhoraNs() - inicio_envio;
+     OlvidarEstado();
+     g_.pase_valido = false;
+   }
+@@ -2191,7 +2193,6 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         CompletarBanda(*imagen, hasta, true, i);
+         // The rows this view writes (edram.cpp): those of a target the draw writes to.
+         if ((mascaras >> (i * 4)) & 0xF) {
+-          ++imagen->escritura_color;
+           imagen->edram_filas = std::max(imagen->edram_filas, hasta);
+         }
+       }
+@@ -2376,11 +2377,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+                                 REXCVAR_GET(nfsmw_dk_todas_las_salidas) ? kTodasLasSalidas
+                                 : ps                                    ? InfoDe(*ps).interpoladores
+                                                                         : 0u);
+-  const DkShader* fs = ps ? ShaderDe(*ps, especializacion, 0, variante_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
++  const uint32_t espec_ps = especializacion | p.especializacion_ps;
++  const DkShader* fs = ps ? ShaderDe(*ps, espec_ps, 0, variante_ps) : (fs_vacio_valido_ ? &fs_vacio_ : nullptr);
+   if (z_con_estencil && fs) {
+     const auto normal = datos_shaders_.find(fs);
+     if (normal != datos_shaders_.end() && normal->second.z_segura) {
+-      const auto* temprana = ShaderDe(*ps, especializacion, 0, variante_ps | kVarianteZTemprana);
++      const auto* temprana = ShaderDe(*ps, espec_ps, 0, variante_ps | kVarianteZTemprana);
+       if (temprana && temprana != fs) {
+         fs = temprana;
+         variante_ps |= kVarianteZTemprana;
+@@ -3013,7 +3015,8 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     // The repeat test: the first draw of a pass, when drawing it again changes nothing, is drawn and timed twice. A
+     // second time much faster than the first means the first paid for something else (a flush, a wait), not for
+     // its pixels.
+-    const bool pruebas = marcar && dibujos_en_pase_ == 0 && !REXCVAR_GET(x360_perfil_solo_marcas);
++    const bool pruebas = marcar && perfil_muestra_ == DetectorPerfilLento::Muestra::Ninguna &&
++                         dibujos_en_pase_ == 0 && !REXCVAR_GET(x360_perfil_solo_marcas);
+     const bool repetir = pruebas && repetible && perfil_marcas_.size() + 5 < kMarcasPerfil;
+     // nfsmw_dk_perfil_variantes: a full-screen textured draw of that kind is also drawn, before its real second copy
+     // (the last one decides the image), with sampler 0 (bilinear, clamped, base level) on every texture (2), with the
+@@ -3098,6 +3101,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         dkCmdBufBindColorWriteState(cmd, &g_.mascaras);
+       }
+     }
++    // Every recorded variant uses this physical scissor and writes at most the guest masks.
++    // The deferred sky takes its own epoch when emitted.
++    for (uint32_t i = 0; i < 4; ++i) {
++      if (ImagenDk* imagen = imagenes_pase_[i]; imagen && ((mascaras >> (i * 4)) & 0xF)) {
++        imagen->escrituras_resolve.Anotar(++imagen->escritura_color, tijera.y, tijera.y + tijera.height);
++      }
++    }
+     // The first variant draw of a shader: its pixel constants 0-16 once (the downsample's tap offsets).
+     if (variantes && ps && constantes_registradas_.insert(fs).second) {
+       std::string c;
+@@ -3322,6 +3332,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     nota.dibujo = std::move(linea);
+   }
+   ++dibujados_;
++  perfil_dibujos_escena_ += (categoria_pase_ == kGpuEscena);
+   cortar_etapa(5);
+   ns_grabando_ += deko::AhoraNs() - inicio_ns - (nucleo_.NsEsperandoValla() - espera_inicio_ns);
+   return true;
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index bd3d08d..8d847e2 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -729,7 +729,6 @@ uint32_t RenderDk::VistaEstencil(const ImagenDk& imagen) {
+ }
+ 
+ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t desde, uint32_t cuantas) {
+-  ++destino.escritura_color;
+   const Geometria gd = GeometriaDe(destino), go = GeometriaDe(origen);
+   const bool z = destino.profundidad;
+   const bool reinterpretar = !z && origen.edram_formato != destino.edram_formato;
+@@ -906,6 +905,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   }
+   dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++  if (!z) destino.escrituras_resolve.Anotar(++destino.escritura_color, y0, y1);
+   if (de_z_un_pase) {
+     destino.edram_estencil = true;
+     destino.edram_estencil_bits = 0xFF;
+@@ -1008,7 +1008,7 @@ bool RenderDk::EdramBorrarComo(const ImagenDk& origen, const TejaEdram& teja, Im
+   } else {
+     dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
+     dkCmdBufSetScissors(cmd, 0, &tijera, 1);
+-    ++destino.escritura_color;
++    destino.escrituras_resolve.Anotar(++destino.escritura_color, y0, y1);
+     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, teja.valor[0], teja.valor[1], teja.valor[2], teja.valor[3]);
+   }
+   borrado_previo_.erase(destino.serie);

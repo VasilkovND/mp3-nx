@@ -1,0 +1,283 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 919e36a..e12ce85 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -310,13 +310,27 @@ class RenderDk final : public DestinosNativos {
+   // The 3D copies since the last barrier: the images they wrote and read (series). Another copy needs a barrier only
+   // when it reads what one of them wrote or writes what one of them reads: GTA IV resolves its G-buffer five times in a
+   // row, and each paid a Fragments barrier (76 per frame; copies were 26 ms of a 60-70 ms GPU frame).
+-  std::vector<uint64_t> copias3d_escritas_, copias3d_leidas_;
+-  bool CopiaDependeDePendientes(uint64_t origen, uint64_t destino) const {
+-    return std::find(copias3d_escritas_.begin(), copias3d_escritas_.end(), origen) != copias3d_escritas_.end() ||
+-           std::find(copias3d_leidas_.begin(), copias3d_leidas_.end(), destino) != copias3d_leidas_.end() ||
+-           std::find(copias3d_escritas_.begin(), copias3d_escritas_.end(), destino) != copias3d_escritas_.end();
++  struct EscrituraCopia {
++    uint64_t serie;
++    uint32_t primera, ultima;  // inclusive groups of 256 rows
++  };
++  static EscrituraCopia EscrituraDe(const ImagenDk& destino, uint32_t y, uint32_t filas) {
++    // Compressed color and depth share auxiliary metadata. Keep whole-image ordering there.
++    if (destino.profundidad || (destino.flags & DkImageFlags_HwCompression) || !filas)
++      return {destino.serie, 0, UINT32_MAX};
++    return {destino.serie, y / 256, static_cast<uint32_t>((uint64_t(y) + filas - 1) / 256)};
++  }
++  std::vector<EscrituraCopia> copias3d_escritas_;
++  std::vector<uint64_t> copias3d_leidas_;
++  bool CopiaDependeDePendientes(uint64_t origen, EscrituraCopia destino) const {
++    if (std::find(copias3d_leidas_.begin(), copias3d_leidas_.end(), destino.serie) != copias3d_leidas_.end())
++      return true;
++    return std::any_of(copias3d_escritas_.begin(), copias3d_escritas_.end(), [&](const EscrituraCopia& previa) {
++      return previa.serie == origen || (previa.serie == destino.serie &&
++             previa.primera <= destino.ultima && destino.primera <= previa.ultima);
++    });
+   }
+-  void AnotarCopia3D(uint64_t origen, uint64_t destino) {
++  void AnotarCopia3D(uint64_t origen, EscrituraCopia destino) {
+     if (copias3d_escritas_.size() > 32) {  // a long run of copies: a barrier comes anyway, the lists just stop growing
+       copias3d_escritas_.clear();
+       copias3d_leidas_.clear();
+@@ -777,7 +791,21 @@ class RenderDk final : public DestinosNativos {
+   std::set<std::pair<uint32_t, uint32_t>> novedad_pares_;
+   std::unordered_set<uint64_t> novedad_texturas_;
+   std::string novedad_dibujo_;
+-  std::vector<std::pair<uint64_t, std::string>> novedades_;
++  struct DatosResolve {
++    int32_t x0, y0, x1, y1;
++    uint32_t teja, formato, ancho_origen, alto_origen, base, ancho_destino, alto_destino, dx, dy, ancho, alto;
++    bool encoger, se_lee;
++  };
++  struct Novedad {
++    uint64_t trabajo;
++    std::string dibujo;
++    DatosResolve resolve;
++  };
++  std::vector<Novedad> novedades_;
++  Novedad& NuevaNovedad() {
++    if (novedades_.size() < kNovedades) return novedades_.emplace_back();
++    return novedades_[novedades_pos_++ % kNovedades];
++  }
+   size_t novedades_pos_ = 0;
+   void VolcarNovedades(uint64_t trabajo);
+   // Black scene diagnostics: the pixel shaders whose first scene draw was already described.
+@@ -1028,13 +1056,16 @@ class RenderDk final : public DestinosNativos {
+     uint32_t ancho, alto;  // the rectangle copied
+     uint32_t origen_ancho, origen_alto, origen_msaa, origen_formato;
+     uint32_t destino_ancho, destino_alto, destino_msaa, destino_formato;
++    uint64_t origen_serie, destino_serie;
++    uint32_t origen_y, destino_y;
+     uint64_t barreras;  // barreras_ + barreras_fragmentos_ at its start (a barrier inside it is the difference)
+     uint64_t barreras_fin;
+   };
+   static constexpr uint32_t kCopiasPerfil = 512;
+   std::vector<CopiaPerfil> perfil_copias_;
+   bool perfil_copia_abierta_ = false;
+-  void PerfilCopia(const char* tipo, const ImagenDk* origen, const ImagenDk* destino, uint32_t ancho, uint32_t alto);
++  void PerfilCopia(const char* tipo, const ImagenDk* origen, const ImagenDk* destino, uint32_t ancho, uint32_t alto,
++                   uint32_t origen_y = 0, uint32_t destino_y = 0);
+   void CerrarPerfilCopia();
+   void PerfilAlCambiarDeFotograma();
+   void InformeDelPerfil();
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 840bb8b..abe56fb 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -104,6 +104,9 @@ REXCVAR_DEFINE_BOOL(x360_resolver_color_sin_copia, false, "X360",
+                     "Un resolve de color de un destino entero (desde la fila 0, todo su ancho, sin conversion) da a la "
+                     "textura la imagen del destino en vez de copiar sus pixeles (la textura ve sus primeras filas) y el "
+                     "destino recibe otra; si el juego vuelve a dibujar en el sin borrarlo, se le devuelve el contenido");
++REXCVAR_DEFINE_BOOL(x360_resolver_color_al_borrar, true, "X360",
++                    "Entrega una imagen de color sin compresion al resolve que tambien borra su origen; "
++                    "copia normalmente si quedan filas vivas, si se lee de vuelta o si cambia el formato");
+ REXCVAR_DEFINE_BOOL(nfsmw_nativo_intercambiar_sin_borrado, true, "NFSMW",
+                     "Renderizador nativo (20/09): intercambiar la imagen tambien cuando la orden de resolve no "
+                     "borra el destino. Se lleva por delante la copia de 1600x1600 del segundo mapa de sombras "
+@@ -765,7 +768,7 @@ void RenderDk::MarcarGpu(uint32_t categoria) {
+ }
+ 
+ void RenderDk::PerfilCopia(const char* tipo, const ImagenDk* origen, const ImagenDk* destino, uint32_t ancho,
+-                           uint32_t alto) {
++                           uint32_t alto, uint32_t origen_y, uint32_t destino_y) {
+   if (!perfilando_ || !nucleo_.TrabajoAbierto()) {
+     return;
+   }
+@@ -776,13 +779,17 @@ void RenderDk::PerfilCopia(const char* tipo, const ImagenDk* origen, const Image
+   const DkGpuAddr marca = perfil_gpu_ + DkGpuAddr(kMarcasPerfil + perfil_copias_.size()) * 32;
+   dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_Timestamp, marca);
+   CopiaPerfil c{tipo, ancho, alto};
++  c.origen_y = origen_y;
++  c.destino_y = destino_y;
+   if (origen) {
++    c.origen_serie = origen->serie;
+     c.origen_ancho = origen->ancho;
+     c.origen_alto = origen->alto;
+     c.origen_msaa = origen->edram_msaa;
+     c.origen_formato = uint32_t(origen->formato);
+   }
+   if (destino) {
++    c.destino_serie = destino->serie;
+     c.destino_ancho = destino->ancho;
+     c.destino_alto = destino->alto;
+     c.destino_msaa = destino->edram_msaa;
+@@ -933,7 +940,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   const uint32_t ranura = VistaDe(origen, 0x688, z ? 0 /* RRRR */ : 0x688);
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+-  PerfilCopia(z ? "3D profundidad" : modos_signo ? "3D con signo" : "3D color", &origen, &destino, ancho, alto);
++  PerfilCopia(z ? "3D profundidad" : modos_signo ? "3D con signo" : "3D color", &origen, &destino, ancho, alto, y0, dy);
+   if (transferencia_sin_barrera_) {
+     BarreraTransferencia();  // a copy engine transfer wrote what this reads (or reads what this writes)
+     transferencia_sin_barrera_ = false;
+@@ -945,9 +952,10 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   // The source was drawn since the last barrier, or a pending 3D copy wrote it or reads the destination: those writes
+   // must reach the texture units first. Copies reading render targets one after another share one barrier.
++  const auto escritura = EscrituraDe(destino, dy, alto);
+   if (rop_sin_barrera_ || fuerza_barrera_copia_ || (z && invalidar_zcull_) ||
+       (copia3d_pendiente_ && (!REXCVAR_GET(x360_copias_sin_barrera) ||
+-                              CopiaDependeDePendientes(origen.serie, destino.serie)))) {
++                              CopiaDependeDePendientes(origen.serie, escritura)))) {
+     dkCmdBufBarrier(cmd, DkBarrier_Fragments,
+                     DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u));
+     ++barreras_fragmentos_;
+@@ -1007,7 +1015,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   ++copias_3d_;
+   copias_directas_ += directa;
+   copia3d_pendiente_ = true;
+-  AnotarCopia3D(origen.serie, destino.serie);
++  AnotarCopia3D(origen.serie, escritura);
+   trabajo_3d_sin_barrera_ = true;  // for a copy engine transfer that comes next
+   OlvidarEstado();
+   return true;
+@@ -1822,14 +1830,18 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         SombraMinimoResueltaEscrita(base_resuelta);
+         ++frontales_ahorrados_;
+       } else if (uint32_t(x0) < destino_render->ancho && uint32_t(y0) < destino_render->alto && ancho && alto &&
+-                 REXCVAR_GET(x360_resolver_color_sin_copia) &&
++                 (REXCVAR_GET(x360_resolver_color_sin_copia) ||
++                  (borrar_color && !a_frontal && REXCVAR_GET(x360_resolver_color_al_borrar) &&
++                   !(destino_render->flags & DkImageFlags_HwCompression) &&
++                   (alto == destino_render->alto ||
++                    (destino_render->banda_sucia && destino_render->alto_borrado <= alto)))) &&
+                  [&] {
+                    // Why a large color resolve is not swapped (the first ones are logged): run 27 swapped none.
+                    const char* motivo =
+                        reducida || encoger || se_lee || capa       ? "vista 4x, encogida, leida o capa"
+                        : x0 || y0 || dx || dy                      ? "no empieza en (0,0)"
+                        : msaa                                      ? "msaa"
+-                       : sesgo_exp                                 ? "exp bias"
++                       : sesgo_exp || exp_previo || escala_8bits != 1.0f ? "exp bias"
+                        : formato_color == 3 || formato_color == 12 || formato_color == 14 ? "formato 7e3 o f14"
+                        : formato_destino == 25 || formato_destino == 26 ? "16 bits fijos"
+                        : resuelta->imagen.tipo != DkImageType_2D || resuelta->imagen.capas != 1 ||
+@@ -1859,6 +1871,11 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         destino_render->contenido_invalido = true;
+         destino_render->resuelta_base = base_resuelta;
+         destino_render->alto_intercambiado = alto;
++        resuelta->imagen.exp_previo = 0;
++        // The texture will sample former ROP writes. The next consumer must see them even
++        // though this resolve did not issue a copy draw. A pending transfer still wins.
++        copia3d_pendiente_ = true;
++        fuerza_barrera_copia_ = true;
+         resuelta->ultima_escritura = ++secuencia_resueltas_;
+         ++resuelta->imagen.version;
+         resuelta->imagen.entero16 = false;
+@@ -1913,16 +1930,12 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // GPU hang diagnostics: every color resolve goes into the ring of VolcarNovedades (the two hangs seen came
+         // 2 s after small resolves at the right edge of the screen).
+         {
+-          std::string linea = fmt::format("resolve ({},{})-({},{}) de {:03X} f{} {}x{} a {:08X} ({}x{}) en ({},{}) {}x{}{}",
+-                                          x0, y0, x1, y1, info_color & 0xFFF, formato_color, destino_render->ancho,
+-                                          destino_render->alto, base_resuelta, resuelta->imagen.ancho,
+-                                          resuelta->imagen.alto, dx, dy, ancho, alto,
+-                                          encoger ? " encogida" : se_lee ? " leida" : "");
+-          if (novedades_.size() < kNovedades) {
+-            novedades_.emplace_back(trabajo_, std::move(linea));
+-          } else {
+-            novedades_[novedades_pos_++ % kNovedades] = {trabajo_, std::move(linea)};
+-          }
++          auto& nota = NuevaNovedad();
++          nota.trabajo = trabajo_;
++          nota.dibujo.clear();
++          nota.resolve = {x0, y0, x1, y1, info_color & 0xFFF, formato_color, destino_render->ancho,
++                          destino_render->alto, base_resuelta, resuelta->imagen.ancho, resuelta->imagen.alto,
++                          dx, dy, ancho, alto, encoger, se_lee};
+         }
+         if (volcando_) {
+           AnotarVolcado(resuelta->imagen, base_resuelta, resuelta->formato_guest);
+@@ -3667,10 +3680,10 @@ void RenderDk::InformeCopiasDelPerfil() {
+     const size_t j = lista[k].second;
+     const CopiaPerfil& c = perfil_copias_[j];
+     REXLOG_INFO("[deko3d] perfil GPU: copia {} ({:.3f} ms{}): {} {}x{}, de {}x{} msaa {} formato {} a {}x{} msaa {} "
+-                "formato {}",
++                "formato {}, imagen {} fila {} -> imagen {} fila {}",
+                 j, lista[k].first, c.barreras_fin != c.barreras ? ", con barrera" : "", c.tipo, c.ancho, c.alto,
+                 c.origen_ancho, c.origen_alto, c.origen_msaa, c.origen_formato, c.destino_ancho, c.destino_alto,
+-                c.destino_msaa, c.destino_formato);
++                c.destino_msaa, c.destino_formato, c.origen_serie, int32_t(c.origen_y), c.destino_serie, int32_t(c.destino_y));
+   }
+ }
+ 
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 5900620..03b20e2 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -3275,11 +3275,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     std::string linea = fmt::format("VS n{} PS {} tipo {} cuenta {}{}", p.vs->numero,
+                                     ps ? fmt::format("n{}", ps->numero) : std::string("-"), tipo, cuenta,
+                                     novedad_dibujo_);
+-    if (novedades_.size() < kNovedades) {
+-      novedades_.emplace_back(trabajo_, std::move(linea));
+-    } else {
+-      novedades_[novedades_pos_++ % kNovedades] = {trabajo_, std::move(linea)};
+-    }
++    auto& nota = NuevaNovedad();
++    nota.trabajo = trabajo_;
++    nota.dibujo = std::move(linea);
+   }
+   ++dibujados_;
+   cortar_etapa(5);
+@@ -3291,8 +3289,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+ void RenderDk::VolcarNovedades(uint64_t trabajo) {
+   size_t n = 0;
+   for (size_t i = 0; i < novedades_.size(); ++i) {
+-    const auto& [t, linea] = novedades_[(novedades_pos_ + i) % novedades_.size()];
++    const auto& [t, dibujo, r] = novedades_[(novedades_pos_ + i) % novedades_.size()];
+     if (t + 1 >= trabajo && t <= trabajo) {
++      const auto linea = dibujo.empty()
++          ? fmt::format("resolve ({},{})-({},{}) de {:03X} f{} {}x{} a {:08X} ({}x{}) en ({},{}) {}x{}{}",
++                        r.x0, r.y0, r.x1, r.y1, r.teja, r.formato, r.ancho_origen, r.alto_origen, r.base,
++                        r.ancho_destino, r.alto_destino, r.dx, r.dy, r.ancho, r.alto,
++                        r.encoger ? " encogida" : r.se_lee ? " leida" : "")
++          : dibujo;
+       REXLOG_WARN("[deko3d] GPU atascada en el trabajo {}: nuevo en el trabajo {}: {}", trabajo, t, linea);
+       ++n;
+     }
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index d0bbf68..74e162b 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -794,12 +794,13 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   PerfilCopia(!z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
+               : estencil_bits ? "EDRAM profundidad + 8 pasadas de stencil"
+                               : "EDRAM profundidad",
+-              &origen, &destino, ancho, y1 - y0);
++              &origen, &destino, ancho, y1 - y0, UINT32_MAX, y0);
+   // What wrote the source (draws, 3D copies, clears; a copy engine transfer needs the full barrier) is done and visible
+   // to the texture units. After other 3D copies only when this one depends on them (RenderDk::CopiaDependeDePendientes).
++  const auto escritura = EscrituraDe(destino, y0, y1 - y0);
+   const bool barrera = transferencia_sin_barrera_ || rop_sin_barrera_ || fuerza_barrera_copia_ || invalidar_zcull_ ||
+                        (copia3d_pendiente_ && (!REXCVAR_GET(x360_copias_sin_barrera) ||
+-                                               CopiaDependeDePendientes(origen.serie, destino.serie)));
++                                               CopiaDependeDePendientes(origen.serie, escritura)));
+   if (barrera) {
+     // ZCULL only when a depth changed outside the depth unit, or this writes one: a color transfer keeps the scene's.
+     const uint32_t zcull = (z || invalidar_zcull_) ? DkInvalidateFlags_Zcull : 0u;
+@@ -924,7 +925,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+     }
+   }
+   copia3d_pendiente_ = true;
+-  AnotarCopia3D(origen.serie, destino.serie);
++  AnotarCopia3D(origen.serie, escritura);
+   trabajo_3d_sin_barrera_ = true;
+   invalidar_zcull_ |= z;
+   borrado_previo_.erase(destino.serie);  // it holds other values than its last clear now

@@ -15,11 +15,14 @@
 // floats from visualsettings.dat, read by sub_8288CF70) is scaled the same way.
 
 #include "mp3_pch.h"
+#include "mp3_menu.h"
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -38,6 +41,8 @@ REXCVAR_DEFINE_BOOL(mp3_sin_tela, false, "MP3",
 REXCVAR_DEFINE_BOOL(mp3_sin_caras, false, "MP3",
                     "Parametros disableBlendshapes y noAnimExpressions del juego: sin formas de mezcla ni expresiones "
                     "faciales (caras quietas en las escenas). Cambia en marcha");
+REXCVAR_DEFINE_BOOL(mp3_lod_adaptativo, true, "MP3",
+                    "Reduce la distancia de los personajes detallados cuando varios fotogramas superan 35 ms");
 REXCVAR_DEFINE_DOUBLE(mp3_lod_peds, 1.0, "MP3",
                       "Escala de la distancia del modelo detallado de los personajes (ped.lod.distance.high y "
                       "pedincar.lod.distance.high). 1 = la del juego; menos = pasan antes al modelo sencillo")
@@ -117,18 +122,19 @@ REX_EXTERN(mp3_ParamRegister) {
 #endif  // MP3_TIENE_mp3_ParamRegister
 
 // Called by the ring thread at each Swap (mp3_gpu.cpp): the settings that change while the game runs.
-void Mp3AplicarDetalle(uint8_t* base) {
+void Mp3AplicarDetalle(uint8_t* base, double factor) {
   if (!base) return;
-  Bandera(base, kSinParticulas, REXCVAR_GET(mp3_sin_particulas), "noptfx");
+  const auto detalle = mp3::menu::DetalleActual();
+  Bandera(base, kSinParticulas, !detalle.particulas, "noptfx");
   Bandera(base, kRenderTemporal, REXCVAR_GET(mp3_render_temporal), "temporalrender");
-  Bandera(base, kSinTela, REXCVAR_GET(mp3_sin_tela), "noclothupdate");
-  Bandera(base, kSinTelaEntorno, REXCVAR_GET(mp3_sin_tela), "noEnvCloth");
-  Bandera(base, kSinFormas, REXCVAR_GET(mp3_sin_caras), "disableBlendshapes");
-  Bandera(base, kSinExpresiones, REXCVAR_GET(mp3_sin_caras), "noAnimExpressions");
-  const double escala = REXCVAR_GET(mp3_lod_peds);
+  Bandera(base, kSinTela, !detalle.tela, "noclothupdate");
+  Bandera(base, kSinTelaEntorno, !detalle.tela, "noEnvCloth");
+  Bandera(base, kSinFormas, !detalle.caras, "disableBlendshapes");
+  Bandera(base, kSinExpresiones, !detalle.caras, "noAnimExpressions");
+  const double escala = std::max(0.1, detalle.distancia * factor);
   for (Lod& l : g_lods) {
     const float actual = LeerF(base, l.direccion);
-    if (actual <= 0.0f) continue;  // not loaded yet
+    if (!std::isfinite(actual) || actual <= 0.0f) continue;  // not loaded yet
     if (actual != l.escrita) l.del_juego = actual;  // the game's own (first time, or the game wrote it again)
     const float deseada = float(l.del_juego * escala);
     if (actual != deseada) {

@@ -1,0 +1,299 @@
+diff --git a/include/rex/x360/deko/grupos_estencil.h b/include/rex/x360/deko/grupos_estencil.h
+new file mode 100644
+index 00000000..cdf826f7
+--- /dev/null
++++ b/include/rex/x360/deko/grupos_estencil.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace rex::x360 {
++
++// Bit i (1..7) is set when physical stencil bits i and i-1 are known equal
++// at every texel in the prefix. Missing information leaves the ordinary bit passes.
++struct GruposEstencil {
++  uint64_t epoch = 0;
++  uint32_t filas = 0;
++  uint8_t iguales = 0;
++
++  void Borrar(uint64_t actual, bool ancho_entero, uint32_t desde, uint32_t hasta, uint8_t valor) {
++    const uint8_t pares = uint8_t(~(valor ^ (valor << 1)) & 0xFE);
++    if (!desde && ancho_entero) {
++      epoch = actual;
++      filas = hasta;
++      iguales = pares;
++    } else if (epoch == actual && desde <= filas) {
++      iguales &= pares;
++      if (ancho_entero) filas = std::max(filas, hasta);
++    }
++  }
++
++  void Dibujar(uint64_t actual, uint32_t y, uint32_t refmask, uint32_t ops) {
++    const uint8_t mask = uint8_t(refmask >> 16);
++    if (!iguales || epoch != actual || y >= filas || !ops || !mask) return;
++    // Keep leaves every pair intact. Zero, replace and invert preserve pairs within
++    // the write mask (replace also needs equal reference bits). Increment/decrement
++    // can carry through any bit. Treat both possible faces and all three outcomes.
++    uint8_t pares = 0xFE;
++    for (unsigned i = 0; i < 3; ++i, ops >>= 3) {
++      const auto op = ops & 7;
++      if (op == 2) pares &= uint8_t(~(refmask ^ (refmask << 1)));
++      if (op != 0 && op != 1 && op != 2 && op != 5) pares = 0;
++    }
++    iguales &= uint8_t(~(mask | (mask << 1)) | (mask & (mask << 1) & pares));
++  }
++
++  uint8_t Pares(uint64_t actual, uint32_t hasta) const {
++    return epoch == actual && hasta <= filas ? iguales : 0;
++  }
++
++  // At least the representative bit; include each consecutive requested neighbour
++  // whose equality to the previous bit was proven for every sampled source texel.
++  static uint8_t Mascara(uint32_t bit, uint8_t pendientes, uint8_t pares) {
++    uint32_t m = 1u << bit;
++    for (uint32_t siguiente = m << 1; siguiente & pendientes & pares; siguiente <<= 1)
++      m |= siguiente;
++    return uint8_t(m);
++  }
++};
++
++}  // namespace rex::x360
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 5ff2eb58..96809def 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -19,6 +19,7 @@
+ 
+ #pragma once
+ 
++#include <rex/x360/deko/grupos_estencil.h>
+ #include <rex/x360/deko/resolve_color.h>
+ #include <deko3d.h>
+ #include <rex/x360/shader_entry.h>
+@@ -149,6 +150,7 @@ struct ImagenDk {
+   bool edram_estencil = false;  // depth: a draw or clear ever put a stencil other than 0 in it
+   // The stencil bits a draw, clear or transfer may have set (EdramTransferir copies only those, a pass per bit).
+   uint8_t edram_estencil_bits = 0;
++  GruposEstencil grupos_estencil;
+   // x360_edram_estencil_perezoso: stencil bit passes of transfers into this depth view not run yet (EdramTransferir
+   // while a pass prepares): run before a draw of the pass uses the stencil, when the pass wrote the view, or dropped
+   // (with its tiles marked stale) at the pass's end. RenderDk::PendienteEstencil.
+@@ -564,6 +566,8 @@ class RenderDk final : public DestinosNativos {
+   uint32_t VistaEstencil(const ImagenDk& imagen);
+   DkShader fs_edram_color_{}, fs_edram_z_{}, fs_edram_z_filas_{};
+   bool edram_z_filas_valido_ = false;
++  DkShader fs_edram_estencil_{};
++  bool edram_fs_estencil_valido_ = false;
+   std::array<DkShader, 3> edram_color_simple_{};
+   std::array<bool, 3> edram_simple_valido_{};
+   int32_t edram_shaders_ = 0;  // 0 not tried, 1 ready, -1 failed
+@@ -1113,6 +1117,7 @@ class RenderDk final : public DestinosNativos {
+     uint64_t barreras;  // barreras_ + barreras_fragmentos_ at its start (a barrier inside it is the difference)
+     uint64_t barreras_fin;
+     bool tras_barrera = false;
++    uint8_t pasadas_estencil = 0, pasadas_agrupadas = 0;
+   };
+   static constexpr uint32_t kCopiasPerfil = 512, kBytesCopiaPerfil = 64;
+   static constexpr uint32_t kBytesPerfil = kMarcasPerfil * 32 + kCopiasPerfil * kBytesCopiaPerfil;
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 782828c4..10d1f652 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -1198,6 +1198,7 @@ void RenderDk::PrepararDestino(ImagenDk& imagen) {
+     dkCmdBufBindRenderTargets(cmd, nullptr, 0, &vista);
+     dkCmdBufSetScissors(cmd, 0, &tijera, 1);
+     dkCmdBufClearDepthStencil(cmd, true, 1.0f, 0xFF, 0);
++    imagen.grupos_estencil.Borrar(epoch_resolve_, true, 0, imagen.alto, 0);
+   } else {
+     dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
+     dkCmdBufSetScissors(cmd, 0, &tijera, 1);
+@@ -2210,6 +2211,7 @@ void RenderDk::BorrarFilas(ImagenDk& destino, uint32_t i, uint32_t desde, uint32
+   if (destino.profundidad) {
+     // The clear also sets the ZCULL data of the bound depth (deko3d).
+     dkCmdBufClearDepthStencil(cmd, !destino.borrado_solo_estencil, destino.borrado_z, 0xFF, destino.borrado_estencil);
++    destino.grupos_estencil.Borrar(epoch_resolve_, true, desde, hasta, destino.borrado_estencil);
+   } else {
+     destino.escrituras_resolve.Anotar(++destino.escritura_color, desde, hasta);
+     const float* c = destino.borrado_color;
+@@ -3929,12 +3931,14 @@ void RenderDk::InformeCopiasDelPerfil() {
+     const bool con_barrera = c.barreras_fin != c.barreras;
+     REXLOG_INFO("[deko3d] perfil GPU: copia {}: {} {}x{}, imagen {} fila {} -> imagen {} fila {}; "
+                 "de {}x{} msaa {} formato {} a {}x{} msaa {} formato {}; pipeline previo {:.3f} ms, barrera {:.3f} "
+-                "ms ({}), operacion {:.3f} ms",
++                "ms ({}), operacion {:.3f} ms{}",
+                 m.indice, c.tipo, c.ancho, c.alto, c.origen_serie, int32_t(c.origen_y), c.destino_serie,
+                 int32_t(c.destino_y), c.origen_ancho, c.origen_alto, c.origen_msaa, c.origen_formato,
+                 c.destino_ancho, c.destino_alto, c.destino_msaa, c.destino_formato, m.ms.previo,
+                 con_barrera ? m.ms.barrera : 0.0,
+-                c.barreras_fin - c.barreras, m.ms.operacion);
++                c.barreras_fin - c.barreras, m.ms.operacion, c.pasadas_estencil ?
++                    fmt::format(", stencil {} pasadas emitidas, {} evitadas por bits iguales", c.pasadas_estencil,
++                                c.pasadas_agrupadas) : std::string{});
+   }
+ }
+ 
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 27303a26..a532223f 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -2219,8 +2219,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     if (imagenes_pase_[4]) {
+       CompletarBanda(*imagenes_pase_[4], hasta, true, 0);
+       const bool escribe_z = (control_profundidad & 0x2) && (control_profundidad & 0x4);
+-      const bool escribe_estencil =
+-          (control_profundidad & 0x1) && ((r[gr::XE_GPU_REG_RB_STENCILREFMASK] >> 16) & 0xFF) != 0;
++      const uint32_t frente = r[gr::XE_GPU_REG_RB_STENCILREFMASK];
++      const uint32_t dorso = estencil_dos_caras ? r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF] : 0;
++      const bool escribe_estencil = (control_profundidad & 0x1) && (((frente | dorso) >> 16) & 0xFF);
+       if (escribe_z || escribe_estencil) {
+         imagenes_pase_[4]->edram_filas = std::max(imagenes_pase_[4]->edram_filas, hasta);
+       }
+@@ -2235,9 +2236,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+           const bool cualquiera = (tres_ops & 0x7) > 2 || ((tres_ops >> 3) & 0x7) > 2 || ((tres_ops >> 6) & 0x7) > 2;
+           return uint8_t(escritura & (cualquiera ? 0xFFu : (refmask & 0xFF)));
+         };
+-        imagenes_pase_[4]->edram_estencil_bits |= bits(r[gr::XE_GPU_REG_RB_STENCILREFMASK], ops);
++        auto& z = *imagenes_pase_[4];
++        z.edram_estencil_bits |= bits(frente, ops);
++        z.grupos_estencil.Dibujar(epoch_resolve_, tijera.y, frente, ops);
+         if (estencil_dos_caras) {
+-          imagenes_pase_[4]->edram_estencil_bits |= bits(r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF], ops_bf);
++          z.edram_estencil_bits |= bits(dorso, ops_bf);
++          z.grupos_estencil.Dibujar(epoch_resolve_, tijera.y, dorso, ops_bf);
+         }
+       }
+     }
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index 10df88ea..3196b607 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/logging.h>
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
+@@ -282,6 +283,17 @@ void main() {
+ }
+ )";
+ 
++// Bit passes change stencil only. Always/Replace is independent of depth, and
++// discarded fragments still leave both aspects intact. texelFetch uses the same
++// tile mapping as the depth pass, including the aligned and per-pixel paths.
++constexpr const char* kFsSoloEstencil = R"(
++layout(binding = 1) uniform usampler2D estencil;
++void main() {
++  ivec2 p = PrimeraMuestra(ivec2(gl_FragCoord.xy));
++  if (p.x < 0 || ((texelFetch(estencil, p, 0).r >> uint(t.tejas.z - 1)) & 1u) == 0u) discard;
++}
++)";
++
+ }  // namespace
+ 
+ bool RenderDk::EdramActiva() const { return REXCVAR_GET(x360_edram_compartida); }
+@@ -656,13 +668,13 @@ void RenderDk::EdramEstencilPendiente(ImagenDk& destino, bool ejecutar) {
+     dkCmdBufBindColorWriteState(cmd, &cws);
+     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+-    const DkShader* shaders[2] = {&vs_salida_, &fs_edram_z_};
++    const DkShader* shaders[2] = {&vs_salida_, edram_fs_estencil_valido_ ? &fs_edram_estencil_ : &fs_edram_z_};
+     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(pe.ranura, 0));
+     dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(pe.ranura_estencil, 0));
+     DkDepthStencilState ds;
+     dkDepthStencilStateDefaults(&ds);
+-    ds.depthTestEnable = true;
++    ds.depthTestEnable = !edram_fs_estencil_valido_;
+     ds.depthWriteEnable = false;
+     ds.depthCompareOp = DkCompareOp_Always;
+     ds.stencilTestEnable = true;
+@@ -682,7 +694,9 @@ void RenderDk::EdramEstencilPendiente(ImagenDk& destino, bool ejecutar) {
+       dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, uint8_t(1u << bit), 0xFF, 0xFF);
+       dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, b.gpu, 256);
+       dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++      if (perfil_copia_abierta_) ++perfil_copias_.back().pasadas_estencil;
+     }
++    destino.grupos_estencil = {};  // the delayed bit writes follow the initial depth pass
+     CerrarPerfilCopia();
+     ++edram_estencil_pasadas_;
+     ++estencil_ejecutados_;
+@@ -711,6 +725,8 @@ bool RenderDk::EdramShaders() {
+   }
+   const auto za = compilador_.Compilar(false, std::string(kFsEdramComun) + "#define FILAS_Z\n" + kFsEdramProfundidad);
+   edram_z_filas_valido_ = za.ok && nucleo_.CargarShader(fs_edram_z_filas_, za.dksh, "EDRAM profundidad alineada");
++  const auto st = compilador_.Compilar(false, std::string(kFsEdramComun) + kFsSoloEstencil);
++  edram_fs_estencil_valido_ = st.ok && nucleo_.CargarShader(fs_edram_estencil_, st.dksh, "EDRAM solo stencil");
+   edram_shaders_ = 1;
+   return true;
+ }
+@@ -817,7 +833,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+   PerfilCopia(z && filas_alineadas ? "EDRAM profundidad filas alineadas" : !z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
+-              : estencil_bits ? "EDRAM profundidad + 8 pasadas de stencil"
++              : estencil_bits ? "EDRAM profundidad + stencil"
+                               : "EDRAM profundidad",
+               &origen, &destino, ancho, y1 - y0, UINT32_MAX, y0);
+   // What wrote the source (draws, 3D copies, clears; a copy engine transfer needs the full barrier) is done and visible
+@@ -939,25 +955,47 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+     destino.edram_estencil = true;
+     destino.edram_estencil_bits |= edram_estencil_de_z_ ? 0xFF : origen.edram_estencil_bits;
+     ++edram_estencil_pasadas_;
++    if (!edram_estencil_de_z_ && edram_fs_estencil_valido_) {
++      const DkShader* solo = &fs_edram_estencil_;
++      dkCmdBufBindShaders(cmd, DkStageFlag_Fragment, &solo, 1);
++      ds.depthTestEnable = false;
++    }
+     ds.depthWriteEnable = false;
+     dkCmdBufBindDepthStencilState(cmd, &ds);
+     // GTA IV's restore rule (edram_estencil_de_z_): 0x80 everywhere from the first pass, then one pass of 0xFF where
+     // there is depth. Otherwise a pass per bit of the source's stencil.
++    // A transfer can wrap its tile range or sample padding outside the source. Keep
++    // independent bit passes unless every possible texel lies in the proven prefix.
++    uint8_t pares = 0;
++    if (!edram_estencil_de_z_ && desde_o + cuantas <= kTejas &&
++        (por_pixel ? ancho <= origen.ancho : go.tejas_fila * go.ancho_teja <= origen.ancho * go.sx)) {
++      const uint32_t hasta_o = por_pixel ? y1 : ((desde_o + cuantas - 1) / go.tejas_fila + 1) * (16 / go.sy);
++      pares = origen.grupos_estencil.Pares(epoch_resolve_, hasta_o);
++    }
++    uint8_t pendientes = origen.edram_estencil_bits;
+     const uint32_t pasadas = edram_estencil_de_z_ ? 1 : 8;
+     for (uint32_t bit = 0; bit < pasadas; ++bit) {
+       // A bit no draw, clear or transfer could have set is 0 in the source: the first pass left it so.
+-      if (!edram_estencil_de_z_ && !((origen.edram_estencil_bits >> bit) & 1)) continue;
++      if (!edram_estencil_de_z_ && !((pendientes >> bit) & 1)) continue;
++      const uint8_t mask = edram_estencil_de_z_ ? 0xFF : GruposEstencil::Mascara(bit, pendientes, pares);
++      pendientes &= ~mask;
+       const deko::Subida b = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+       if (!b) break;
+       int32_t ub[16];
+       std::memcpy(ub, u, sizeof(ub));
+       ub[10] = int32_t(bit + 1);
+       std::memcpy(b.cpu, ub, sizeof(ub));
+-      dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, edram_estencil_de_z_ ? 0xFF : uint8_t(1u << bit), 0xFF, 0xFF);
++      dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, mask, 0xFF, 0xFF);
+       dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, b.gpu, 256);
+       dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++      if (perfil_copia_abierta_) {
++        auto& copia = perfil_copias_.back();
++        ++copia.pasadas_estencil;
++        if (!edram_estencil_de_z_) copia.pasadas_agrupadas += std::popcount(mask) - 1;
++      }
+     }
+   }
++  if (ds.stencilTestEnable) destino.grupos_estencil = {};
+   CerrarPerfilCopia();
+   copia3d_pendiente_ = true;
+   AnotarCopia3D(origen.serie, escritura);
+@@ -1012,6 +1050,7 @@ bool RenderDk::EdramBorrarComo(const ImagenDk& origen, const TejaEdram& teja, Im
+     dkCmdBufClearDepthStencil(cmd, true, teja.valor[0], 0xFF, estencil);
+     destino.edram_estencil |= estencil != 0;
+     destino.edram_estencil_bits |= estencil;
++    destino.grupos_estencil.Borrar(epoch_resolve_, ancho == destino.ancho, y0, y1, estencil);
+     invalidar_zcull_ = true;
+   } else {
+     dkCmdBufBindRenderTarget(cmd, &vista, nullptr);

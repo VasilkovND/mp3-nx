@@ -1,0 +1,257 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 96809def..30f97161 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -378,6 +378,8 @@ class RenderDk final : public DestinosNativos {
+   std::set<int32_t> sesgos_vistos_copia_;  // exponent biases of color resolves already logged
+   std::set<int32_t> sesgos_vistos_destino_;  // (bias, format) of render targets already logged
+   bool fs_copia_7e3_valido_ = false;
++  DkShader fs_reduccion_7e3_{};
++  bool fs_reduccion_7e3_valido_ = false;
+   // A resolved texture sampled with signed or biased components (TextureSign 1 or 2): the GPU applies them while
+   // fetching, the host image holds the unsigned values, so a converted copy is sampled instead (texturas.cpp).
+   struct ConvertidaSigno {
+@@ -569,6 +571,8 @@ class RenderDk final : public DestinosNativos {
+   DkShader fs_edram_estencil_{};
+   bool edram_fs_estencil_valido_ = false;
+   std::array<DkShader, 3> edram_color_simple_{};
++  DkShader fs_edram_rgba8_a_rg16_1x_{};
++  bool edram_rgba8_a_rg16_1x_valido_ = false;
+   std::array<bool, 3> edram_simple_valido_{};
+   int32_t edram_shaders_ = 0;  // 0 not tried, 1 ready, -1 failed
+   uint64_t edram_transferencias_ = 0, edram_pixeles_ = 0, edram_sin_soporte_ = 0, edram_fotogramas_ = 0;
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 10d1f652..308b3443 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -482,6 +482,28 @@ void main() {
+   color = Limitado(texelFetch(origen, p, 0), tope) * copia.escala;
+ }
+ )";
++// Four physical samples of a 7e3 resolve. Offsets are constant fetch offsets;
++// each sample is limited before the same ordered sum and exponent scale.
++constexpr const char* kFsReduccion7e3 = R"(#version 460
++layout(binding = 0) uniform sampler2D origen;
++layout(std140, binding = 0) uniform Copia {
++  ivec4 desplazamiento;
++  ivec4 modos;
++  vec4 escala;
++} copia;
++layout(location = 0) out vec4 color;
++vec4 Limitado(vec4 t) {
++  return vec4(greaterThan(t, vec4(0.0))) * min(t, vec4(31.875, 31.875, 31.875, 1.0));
++}
++void main() {
++  ivec2 p = (ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy) * 2;
++  color = (Limitado(texelFetch(origen, p, 0)) +
++           Limitado(texelFetchOffset(origen, p, 0, ivec2(1, 0))) +
++           Limitado(texelFetchOffset(origen, p, 0, ivec2(0, 1))) +
++           Limitado(texelFetchOffset(origen, p, 0, ivec2(1, 1)))) * 0.25 * copia.escala;
++}
++)";
++
+ // The same copy with each channel's TextureSign applied: 1 reads the 8-bit value as signed, 2 as biased (2x - 1).
+ constexpr const char* kFsCopiaSigno = R"(#version 460
+ layout(binding = 0) uniform sampler2D origen;
+@@ -960,6 +982,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   const bool directa = !modos_signo && !solo_finito && !reducir2x2 && shader_directo >= 0 &&
+                        x0 == dx && y0 == dy && fs_copia_directa_valido_[shader_directo] && REXCVAR_GET(x360_copias_directas);
++  const bool reduccion_7e3 = reducir2x2 && limitar_7e3 && !solo_finito && fs_reduccion_7e3_valido_;
+   deko::Subida ubo{};
+   if (!directa) {
+     ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+@@ -991,7 +1014,8 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+-  PerfilCopia(z ? "3D profundidad" : modos_signo ? "3D con signo" : "3D color", &origen, &destino, ancho, alto, y0, dy);
++  PerfilCopia(z ? "3D profundidad" : modos_signo ? "3D con signo" : reduccion_7e3 ? "3D HDR 2x2" : "3D color",
++             &origen, &destino, ancho, alto, reducir2x2 ? 2 * y0 : y0, dy);
+   if (transferencia_sin_barrera_) {
+     // A Full barrier already orders the transfer. Include the pending depth metadata
+     // invalidation here when this copy binds depth, avoiding a second Fragments barrier.
+@@ -1066,6 +1090,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+                                 directa       ? &fs_copia_directa_[shader_directo]
+                                 : z           ? &fs_copia_profundidad_
+                                 : modos_signo ? &fs_copia_signo_
++                                : reduccion_7e3 ? &fs_reduccion_7e3_
+                                 : limitar_7e3 ? &fs_copia_7e3_
+                                               : &fs_copia_color_};
+   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+@@ -2997,6 +3022,9 @@ bool RenderDk::CrearShadersSalida() {
+   if (!fs_copia_7e3_valido_) {
+     REXLOG_ERROR("[deko3d] no se pudo compilar la copia de 7e3: {}", c7e3.log);
+   }
++  const auto reduccion = compilador_.Compilar(false, kFsReduccion7e3);
++  fs_reduccion_7e3_valido_ = reduccion.ok &&
++      nucleo_.CargarShader(fs_reduccion_7e3_, reduccion.dksh, "resolve HDR 2x2");
+   const deko::Compilador::Resultado zc = compilador_.Compilar(false, kFsZComoColor);
+   fs_z_como_color_valido_ = zc.ok && nucleo_.CargarShader(fs_z_como_color_, zc.dksh, "profundidad como color");
+   if (!fs_z_como_color_valido_) {
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index 3196b607..440516ef 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -258,6 +258,35 @@ void main() {
+ }
+ )";
+ 
++// Both logical views use 1x samples, four bytes per texel and 80x16 tiles.
++// The source is RGBA8 UNORM. Recover the two signed little-endian 16-bit
++// guest values directly from its four bytes, retaining the original normalization.
++constexpr const char* kFsRgba8ARg16_1x = R"(
++layout(binding = 0) uniform sampler2D fuente;
++layout(location = 0) out vec4 color;
++void main() {
++  uvec2 pixel = uvec2(gl_FragCoord.xy);
++  ivec2 p;
++  if (t.mapa.x != 0) {
++    p = ivec2(pixel) + ivec2(0, t.mapa.y);
++  } else {
++    uint columna = pixel.x / 80u;
++    uint teja = (uint(t.destino.x) + (pixel.y / 16u) * uint(t.destino.y) + columna) & 2047u;
++    if (((teja - uint(t.tejas.x)) & 2047u) >= uint(t.tejas.y)) discard;
++    uint relativa = (teja - uint(t.origen.x)) & 2047u;
++    // mapa.z = ceil(2^21 / pitch). For tile <= 2047 and pitch <= 1024
++    // the excess is less than 1/pitch, so the quotient is exact.
++    uint fila = (relativa * uint(t.mapa.z)) >> 21;
++    uint col = relativa - fila * uint(t.origen.y);
++    p = ivec2(col * 80u + pixel.x % 80u, fila * 16u + pixel.y % 16u);
++  }
++  vec4 b = roundEven(texelFetch(fuente, p, 0) * 255.0);
++  vec2 hi = b.yw - step(vec2(128.0), b.yw) * 256.0;
++  vec2 signos = b.xz + hi * 256.0;
++  color = vec4(max(signos / 32767.0, vec2(-1.0)) * 32.0, 0.0, 0.0);
++}
++)";
++
+ // Depth: the first sample's depth, written with gl_FragDepth. With t.tejas.z = 1 + bit, the stencil instead: the pixel
+ // is kept only where that bit of the source's stencil is set (the draw writes that bit with a stencil replace).
+ constexpr const char* kFsEdramProfundidad = R"(
+@@ -723,6 +752,9 @@ bool RenderDk::EdramShaders() {
+                                                  formatos[i] + kFsEdramColor);
+     edram_simple_valido_[i] = fs.ok && nucleo_.CargarShader(edram_color_simple_[i], fs.dksh, "EDRAM color 1x");
+   }
++  const auto rg16 = compilador_.Compilar(false, std::string(kFsEdramComun) + kFsRgba8ARg16_1x);
++  edram_rgba8_a_rg16_1x_valido_ = rg16.ok &&
++      nucleo_.CargarShader(fs_edram_rgba8_a_rg16_1x_, rg16.dksh, "EDRAM RGBA8 a RG16 1x");
+   const auto za = compilador_.Compilar(false, std::string(kFsEdramComun) + "#define FILAS_Z\n" + kFsEdramProfundidad);
+   edram_z_filas_valido_ = za.ok && nucleo_.CargarShader(fs_edram_z_filas_, za.dksh, "EDRAM profundidad alineada");
+   const auto st = compilador_.Compilar(false, std::string(kFsEdramComun) + kFsSoloEstencil);
+@@ -816,6 +848,12 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+       desde_o % go.tejas_fila == 0 && cuantas % gd.tejas_fila == 0 && desde + cuantas <= kTejas &&
+       desde_o + cuantas <= kTejas;
+   const int32_t delta_filas = (int32_t(desde_o / go.tejas_fila) - int32_t(desde / gd.tejas_fila)) * 16;
++  const bool rgba8_a_rg16 = edram_rgba8_a_rg16_1x_valido_ && !z && gd.sx == 1 && gd.sy == 1 &&
++      go.sx == 1 && go.sy == 1 && gd.ancho_teja == 80 && go.ancho_teja == 80 && go.tejas_fila <= 1024 && origen.edram_formato == 0 &&
++      destino.edram_formato == 4 && origen.formato == DkImageFormat_RGBA8_Unorm &&
++      destino.formato == DkImageFormat_RG16_Float;
++  const uint32_t reciproco = rgba8_a_rg16 ? ((1u << 21) + go.tejas_fila - 1) / go.tejas_fila
++                                          : 65536u / go.tejas_fila;
+   const int32_t u[16] = {int32_t(destino.edram_base), int32_t(gd.tejas_fila),
+                          int32_t(gd.sx | (gd.sy << 4) | (gd.ancho_teja << 8)),
+                          int32_t(destino.edram_formato | (z && edram_estencil_de_z_ ? 0x100u : 0u)),
+@@ -823,7 +861,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+                          int32_t(go.sx | (go.sy << 4) | (go.ancho_teja << 8)), int32_t(origen.edram_formato),
+                          int32_t((destino.edram_base + desde) & (kTejas - 1)), int32_t(cuantas),
+                          reinterpretar ? 1 : 0, por_pixel ? 2 : 1, int32_t(filas_alineadas), delta_filas,
+-                         int32_t(65536 / go.tejas_fila), 0};
++                         int32_t(reciproco), 0};
+   std::memcpy(ubo.cpu, u, sizeof(u));
+   const uint32_t ranura = VistaDe(origen, 0x688, z ? 0 : 0x688);
+   const bool estencil = z && REXCVAR_GET(x360_edram_estencil);
+@@ -832,7 +870,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+   const uint32_t ranura_estencil = estencil ? VistaEstencil(origen) : 0;
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+-  PerfilCopia(z && filas_alineadas ? "EDRAM profundidad filas alineadas" : !z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
++  PerfilCopia(rgba8_a_rg16 ? "EDRAM RGBA8 a RG16 1x" : z && filas_alineadas ? "EDRAM profundidad filas alineadas" : !z ? (reinterpretar ? "EDRAM color reinterpretado" : "EDRAM color")
+               : estencil_bits ? "EDRAM profundidad + stencil"
+                               : "EDRAM profundidad",
+               &origen, &destino, ancho, y1 - y0, UINT32_MAX, y0);
+@@ -895,6 +933,7 @@ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t des
+                           origen.edram_formato == 0 && destino.edram_formato == 4 ? 2 : 0;
+     if (edram_simple_valido_[modo]) fs = &edram_color_simple_[modo];
+   }
++  if (rgba8_a_rg16) fs = &fs_edram_rgba8_a_rg16_1x_;
+   const DkShader* shaders[2] = {&vs_salida_, fs};
+   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+diff --git a/src/x360/deko/geometria.cpp b/src/x360/deko/geometria.cpp
+index 93c3adea..205ab4af 100644
+--- a/src/x360/deko/geometria.cpp
++++ b/src/x360/deko/geometria.cpp
+@@ -50,9 +50,14 @@ uint64_t Plegar(uint64_t h, uint64_t v) {
+   return h ^ (h >> 29);
+ }
+ 
+-uint64_t HuellaLinea(const uint8_t* datos, uint32_t bytes, uint32_t i) {
+-  const uint32_t inicio = i * kLinea;
+-  return XXH3_64bits(datos + inicio, std::min(kLinea, bytes - inicio));
++uint64_t HuellaLineaCompleta(const uint8_t* datos, uint32_t i) {
++  // XXH3 specializes its 64-byte path at compile time. Only the final guest line has a variable length.
++  return XXH3_64bits(datos + size_t(i) * kLinea, kLinea);
++}
++
++uint64_t HuellaUltimaLinea(const uint8_t* datos, uint32_t bytes) {
++  const uint32_t longitud = (bytes - 1) % kLinea + 1;
++  return XXH3_64bits(datos + (bytes - longitud), longitud);
+ }
+ 
+ }  // namespace
+@@ -66,16 +71,18 @@ uint64_t AlmacenGeometria::Huellas(const uint8_t* datos, uint32_t bytes, uint64_
+   for (uint32_t p = 0; p < kFases; ++p) {
+     fases[p] = 0x13198A2E03707344ull + p;
+   }
+-  uint64_t primera = 0, ultima = 0;
+-  for (uint32_t i = 0; i < lineas; ++i) {
+-    const uint64_t h = HuellaLinea(datos, bytes, i);
++  const uint64_t primera = HuellaLineaCompleta(datos, 0);
++  completa = Plegar(completa, primera);
++  fases[0] = Plegar(fases[0], primera);
++  const uint32_t fin = lineas - 1;
++  for (uint32_t i = 1; i < fin; ++i) {
++    const uint64_t h = HuellaLineaCompleta(datos, i);
+     completa = Plegar(completa, h);
+     fases[i % kFases] = Plegar(fases[i % kFases], h);
+-    if (i == 0) {
+-      primera = h;
+-    }
+-    ultima = h;
+   }
++  const uint64_t ultima = HuellaUltimaLinea(datos, bytes);
++  completa = Plegar(completa, ultima);
++  fases[fin % kFases] = Plegar(fases[fin % kFases], ultima);
+   for (uint32_t p = 0; p < kFases; ++p) {
+     fases[p] = Plegar(Plegar(fases[p], primera), ultima);
+   }
+@@ -83,14 +90,21 @@ uint64_t AlmacenGeometria::Huellas(const uint8_t* datos, uint32_t bytes, uint64_
+ }
+ 
+ uint64_t AlmacenGeometria::HuellaFase(const uint8_t* datos, uint32_t bytes, uint32_t fase, uint64_t& leidos) {
+-  const uint32_t lineas = (bytes + kLinea - 1) / kLinea;
++  // Only called for entries with phase hashes (more than kFases lines).
++  const uint32_t fin = (bytes - 1) / kLinea;
++  const uint64_t primera = HuellaLineaCompleta(datos, 0);
++  const uint64_t ultima = HuellaUltimaLinea(datos, bytes);
+   uint64_t h = 0x13198A2E03707344ull + fase;
+-  for (uint32_t i = fase; i < lineas; i += kFases) {
+-    h = Plegar(h, HuellaLinea(datos, bytes, i));
+-    leidos += kLinea;
+-  }
+-  leidos += 2 * kLinea;
+-  return Plegar(Plegar(h, HuellaLinea(datos, bytes, 0)), HuellaLinea(datos, bytes, lineas - 1));
++  uint32_t i = fase;
++  if (fase == 0) {
++    h = Plegar(h, primera);
++    i += kFases;
++  }
++  for (; i < fin; i += kFases) h = Plegar(h, HuellaLineaCompleta(datos, i));
++  if (i == fin) h = Plegar(h, ultima);
++  // Historical statistic counts the logical 64-byte lines, including both endpoint folds.
++  leidos += (uint64_t((fin - fase) / kFases) + 3) * kLinea;
++  return Plegar(Plegar(h, primera), ultima);
+ }
+ 
+ void AlmacenGeometria::Crear(Nucleo& nucleo, uint32_t mb, bool muestreo) {

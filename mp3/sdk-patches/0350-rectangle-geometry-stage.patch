@@ -1,0 +1,198 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 9d85ae05..067966d6 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -233,6 +233,7 @@ class RenderDk final : public DestinosNativos {
+   void EstadisticasOclusion(uint64_t valores[5]) const override;
+   bool Dibujar(const PeticionDibujo& peticion) override;  // nfsmw_dk_dibujos.cpp
+   void PedirVolcado() override { volcado_pedido_ = true; }
++  bool CargarShaderRectangulos(std::span<const uint8_t> dksh) override;
+   EstadisticasDibujos EstadisticasDeDibujos() const override;
+   void EsperarSubidas() override {}  // vertices are copied on the ring thread, before Dibujar returns
+   uint64_t CopiasProfundidad() const override { return copias_profundidad_; }
+@@ -906,6 +907,8 @@ class RenderDk final : public DestinosNativos {
+   };
+   std::shared_ptr<Bandeja> bandeja_ = std::make_shared<Bandeja>();
+   std::unordered_map<uint64_t, bool> en_fondo_;  // keys queued (by a hash of the key)
++  DkShader gs_rectangulos_{};
++  bool gs_rectangulos_valido_ = false;
+   DkShader fs_vacio_{};
+   bool fs_vacio_valido_ = false;
+ 
+@@ -922,6 +925,7 @@ class RenderDk final : public DestinosNativos {
+     bool pase_valido = false;
+     uint32_t pase_ancho = 0, pase_alto = 0;
+     uint64_t pase_serie = 0;  // goes up at every pass change (the framing cache depends on it)
++    const DkShader* gs = nullptr;
+     const DkShader* vs = nullptr;
+     const DkShader* ps = nullptr;
+     DkRasterizerState raster{};
+diff --git a/include/rex/x360/destinos.h b/include/rex/x360/destinos.h
+index 81751132..0db38a7a 100644
+--- a/include/rex/x360/destinos.h
++++ b/include/rex/x360/destinos.h
+@@ -17,6 +17,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <memory>
++#include <span>
+ #include <vector>
+ 
+ namespace rex::memory {
+@@ -117,6 +118,8 @@ class DestinosNativos {
+   virtual bool Dibujar(const PeticionDibujo& peticion) = 0;
+   // Debugging: every texture resolved during the next frame is written to the SD card as a BMP (a backend that can).
+   virtual void PedirVolcado() {}
++  // Optional geometry stage for titles supplying their translated VS/PS varying layout.
++  virtual bool CargarShaderRectangulos(std::span<const uint8_t>) { return false; }
+   virtual EstadisticasDibujos EstadisticasDeDibujos() const = 0;
+   // Deferred vertex copies finished: before returning the read pointer to the game.
+   virtual void EsperarSubidas() = 0;
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index d87fbb75..10de0d87 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -599,10 +599,23 @@ bool RenderDk::CalcularEntrada(const PeticionDibujo& p, EntradaVerticesDk& entra
+     if (q == SIZE_MAX) {
+       return Rechazar(21, "fetch de vertices no encontrado en el VS parcheado");
+     }
+-    const uint32_t d0 = parcheado[q], d1 = parcheado[q + 1], d2 = parcheado[q + 2];
+-    const uint32_t ranura = ((d0 >> 20) & 0x1F) * 3 + ((d0 >> 25) & 0x3);
++    const uint32_t d1 = parcheado[q + 1], d2 = parcheado[q + 2];
++    // A mini fetch keeps the address of the preceding full vfetch. The
++    // declaration table can be in semantic order; compare instruction addresses.
++    size_t full = q;
++    if (d1 & (1u << 30)) {
++      full = SIZE_MAX;
++      for (const ElementoVertice& fetch : vs.elementos) {
++        const size_t i = size_t(fetch.instruccion) * 3;
++        if (i < q && (parcheado[i] & 0x1F) == 0 && !(parcheado[i + 1] & (1u << 30)) &&
++            (full == SIZE_MAX || i > full)) full = i;
++      }
++      if (full == SIZE_MAX) return Rechazar(21, "mini fetch sin fetch completo");
++    }
++    const uint32_t direccion = parcheado[full];
++    const uint32_t ranura = ((direccion >> 20) & 0x1F) * 3 + ((direccion >> 25) & 0x3);
+     const uint32_t formato = (d1 >> 16) & 0x3F;
+-    const uint32_t zancada = (d2 & 0xFF) * 4;
++    const uint32_t zancada = (parcheado[full + 2] & 0xFF) * 4;
+     const int32_t offset = (int32_t(d2 << 1) >> 9) * 4;
+     if (elemento.manual) {
+       // Read by the shader at the index it computes (dsVfetch): the whole buffer as a storage buffer, described here.
+@@ -950,6 +963,11 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
+   return true;
+ }
+ 
++bool RenderDk::CargarShaderRectangulos(std::span<const uint8_t> dksh) {
++  gs_rectangulos_valido_ = nucleo_.CargarShader(gs_rectangulos_, dksh, "rectangle list");
++  return gs_rectangulos_valido_;
++}
++
+ // ---- The deferred sky
+ 
+ void RenderDk::EmitirCieloPendiente() {
+@@ -962,8 +980,8 @@ void RenderDk::EmitirCieloPendiente() {
+   const Grabado& e = c.estado;
+   DkCmdBuf cmd = nucleo_.comandos();
+   // Everything it would have emitted in its own place, from what it left in g_; then nothing tracked holds.
+-  const DkShader* shaders[2] = {e.vs, e.ps};
+-  dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
++  const DkShader* shaders[] = {e.vs, e.ps, e.gs};
++  dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, e.gs ? 3 : 2);
+   dkCmdBufBindRasterizerState(cmd, &e.raster);
+   dkCmdBufBindColorState(cmd, &e.color);
+   dkCmdBufBindColorWriteState(cmd, &e.mascaras);
+@@ -1011,6 +1029,7 @@ void RenderDk::EmitirCieloPendiente() {
+   // The next draw emits all of its own state again; the pass stays bound. What it compares without g_.valido (the
+   // shaders and the uniform buffers) is what the sky left bound.
+   g_.valido = false;
++  g_.gs = e.gs;
+   g_.vs = e.vs;
+   g_.ps = e.ps;
+   std::copy(std::begin(e.ubo), std::end(e.ubo), std::begin(g_.ubo));
+@@ -1300,6 +1319,10 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       primitiva = DkPrimitive_TriangleStrip;
+       admite_reinicio = true;
+       break;
++    case 8:
++      if (!gs_rectangulos_valido_) return Rechazar(108, "rect list sin geometry shader");
++      primitiva = DkPrimitive_Triangles;
++      break;
+     case 13:
+       primitiva = DkPrimitive_Quads;  // native (the Vulkan backend makes triangle lists of them)
+       break;
+@@ -1352,6 +1375,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     hay_destino = true;
+   }
+   const uint32_t control_profundidad = r[gr::XE_GPU_REG_RB_DEPTHCONTROL];
++  const bool estencil_dos_caras = tipo != 8 && (control_profundidad & 0x80);
+   // 0330: with the interface layer on, the FXAA writes RGB only (its oC0.w is a luma - as f3's alpha it made
+   // the layer a near-opaque veil): after the game's own clears, the alpha that is left when the HUD has drawn is
+   // the UI's own coverage, and the presenter blends the layer by exactly that.
+@@ -2106,14 +2130,13 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         // increments, decrements and invert. The back face's own when it is on (bit 7).
+         const uint32_t ops = (control_profundidad >> 11) & 0x1FF;
+         const uint32_t ops_bf = (control_profundidad >> 23) & 0x1FF;
+-        const bool dos_caras = (control_profundidad >> 7) & 0x1;
+         auto bits = [](uint32_t refmask, uint32_t tres_ops) {
+           const uint32_t escritura = (refmask >> 16) & 0xFF;
+           const bool cualquiera = (tres_ops & 0x7) > 2 || ((tres_ops >> 3) & 0x7) > 2 || ((tres_ops >> 6) & 0x7) > 2;
+           return uint8_t(escritura & (cualquiera ? 0xFFu : (refmask & 0xFF)));
+         };
+         imagenes_pase_[4]->edram_estencil_bits |= bits(r[gr::XE_GPU_REG_RB_STENCILREFMASK], ops);
+-        if (dos_caras) {
++        if (estencil_dos_caras) {
+           imagenes_pase_[4]->edram_estencil_bits |= bits(r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF], ops_bf);
+         }
+       }
+@@ -2289,9 +2312,11 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+   }
+   nucleo_.InvalidarCodigoSiHaceFalta();  // code copied in the middle of a frame (rex/ui/deko3d/nucleo.h)
+-  if (vs != g_.vs || fs != g_.ps) {
+-    const DkShader* shaders[2] = {vs, fs};
+-    dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
++  const DkShader* gs = tipo == 8 ? &gs_rectangulos_ : nullptr;
++  if (vs != g_.vs || fs != g_.ps || gs != g_.gs) {
++    const DkShader* shaders[] = {vs, fs, gs};
++    dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, gs ? 3 : 2);
++    g_.gs = gs;
+     g_.vs = vs;
+     g_.ps = fs;
+   }
+@@ -2301,7 +2326,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     DkRasterizerState rs = Ceros<DkRasterizerState>();
+     dkRasterizerStateDefaults(&rs);
+     const bool frente = modo_sc & 0x1, dorso = (modo_sc >> 1) & 0x1;
+-    rs.cullMode = frente && dorso ? DkFace_FrontAndBack : frente ? DkFace_Front : dorso ? DkFace_Back : DkFace_None;
++    rs.cullMode = gs ? DkFace_None : frente && dorso ? DkFace_FrontAndBack : frente ? DkFace_Front : dorso ? DkFace_Back : DkFace_None;
+     // PA_SU_SC_MODE_CNTL.face: 1 = clockwise is the front. deko3d decides the facing in framebuffer coordinates
+     // (row 0 at the top) like Vulkan, and the window positions are the same with a flipped viewport.
+     rs.frontFace = (modo_sc & 0x4) ? DkFrontFace_CW : DkFrontFace_CCW;
+@@ -2381,7 +2406,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       ds.stencilFrontPassOp = DkStencilOp(((d >> 14) & 0x7) + 1);
+       ds.stencilFrontDepthFailOp = DkStencilOp(((d >> 17) & 0x7) + 1);
+       ds.stencilFrontCompareOp = DkCompareOp(((d >> 8) & 0x7) + 1);
+-      if ((d >> 7) & 0x1) {
++      if (estencil_dos_caras) {
+         ds.stencilBackCompareOp = DkCompareOp(((d >> 20) & 0x7) + 1);
+         ds.stencilBackFailOp = DkStencilOp(((d >> 23) & 0x7) + 1);
+         ds.stencilBackPassOp = DkStencilOp(((d >> 26) & 0x7) + 1);
+@@ -2393,7 +2418,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         ds.stencilBackDepthFailOp = ds.stencilFrontDepthFailOp;
+       }
+       const uint32_t frente = r[gr::XE_GPU_REG_RB_STENCILREFMASK];
+-      const uint32_t dorso = ((d >> 7) & 0x1) ? r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF] : frente;
++      const uint32_t dorso = estencil_dos_caras ? r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF] : frente;
+       if (ds.stencilTestEnable && (!g_.valido || frente != g_.stencil[0] || dorso != g_.stencil[1])) {
+         // ref in bits 0-7, compare mask in 8-15, write mask in 16-23
+         dkCmdBufSetStencil(cmd, DkFace_Front, uint8_t(frente >> 16), uint8_t(frente), uint8_t(frente >> 8));
+@@ -2418,7 +2443,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       if (ds.stencilTestEnable &&
+           (ds.stencilFrontCompareOp != DkCompareOp_Always || ds.stencilBackCompareOp != DkCompareOp_Always)) {
+         const uint32_t frente = r[gr::XE_GPU_REG_RB_STENCILREFMASK] & 0xFFFF;  // ref and compare mask
+-        const uint32_t dorso = ((control_profundidad >> 7) & 0x1) ? r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF] & 0xFFFF
++        const uint32_t dorso = estencil_dos_caras ? r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF] & 0xFFFF
+                                                                   : frente;
+         clave |= (uint64_t(ds.stencilFrontCompareOp) << 2) | (uint64_t(ds.stencilBackCompareOp) << 6) |
+                  (uint64_t(frente) << 10) | (uint64_t(dorso) << 26) | (1ull << 42);

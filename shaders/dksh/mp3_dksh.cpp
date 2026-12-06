@@ -268,12 +268,23 @@ int main(int argc, char** argv) try {
   // The key is the value masked to the bits the shader reads (MascaraEspecializacion): variants that differ only
   // in other bits are the same DKSH, compiled once.
   std::vector<uint32_t> mascaras(shaders.size());
+  // UI draws can pair the HUD vertex shader with different pixel shaders.
+  // Bake precisely the output masks that this library can request from it.
+  std::set<uint32_t> entradas_ps;
   size_t mascaras_erroneas = 0;
   for (size_t i = 0; i < shaders.size(); ++i) {
     mascaras[i] = rex::deko3d::MascaraEspecializacion(shaders[i].spirv);
+    // MP3 uses inexpensive PCF and alpha testing together on shadowed materials.
+    // These combinations otherwise compiled on the Switch during combat.
+    constexpr uint32_t pcf_alpha = SPEC_CONSTANT_PCF_BARATO | SPEC_CONSTANT_ALPHA_TEST;
+    if (!shaders[i].vertices && mascaras[i] != ~0u && (mascaras[i] & pcf_alpha) == pcf_alpha) {
+      for (uint32_t f = 0; f < 8; ++f)
+        trabajo.push_back({i, kBase | pcf_alpha | (f << SPEC_CONSTANT_ALPHA_FUNC_SHIFT), ~0u});
+    }
     // The same from the GLSL: every line that names the constant, as SPIRV-Cross writes it. A bit read there and
     // missing from the mask would make two different shaders share a DKSH.
     const rex::deko3d::GlslDeko g = rex::deko3d::SpirvAGlsl(shaders[i].spirv, 0);
+    if (!shaders[i].vertices && !g.glsl.empty()) entradas_ps.insert(g.interpoladores);
     uint32_t leidos = 0;
     bool raro = false;
     for (size_t at = g.glsl.find("g_SpecConstants"); at != std::string::npos;
@@ -295,6 +306,12 @@ int main(int argc, char** argv) try {
       ++mascaras_erroneas;
       std::printf("MASCARA ERRONEA %s: SPIR-V %08X, GLSL lee %08X%s\n", nombre(i).c_str(), mascaras[i], leidos,
                   raro ? " y la usa de otra forma" : "");
+    }
+  }
+  for (size_t i = 0; i < shaders.size(); ++i) {
+    if (!shaders[i].vertices || shaders[i].huella != UINT64_C(0x9d29d43d5301b96c)) continue;
+    for (uint32_t espec : EspecializacionesPorDefecto(true)) {
+      for (uint32_t entradas : entradas_ps) trabajo.push_back({i, espec, entradas});
     }
   }
   // --variantes: the variants the console asked for and this cache lacked (the renderer logs each one it compiles in
@@ -323,6 +340,23 @@ int main(int argc, char** argv) try {
       ++anadidas;
     }
     std::printf("%zu variantes de %s (%zu de shaders que ya no estan)\n", anadidas, variantes.string().c_str(), sin_shader);
+  }
+  // Preserve every requested output mask for both vertex declarations. The
+  // caster pixel shader reads TEXCOORD0; position-only is also used.
+  for (size_t i = 0; i < shaders.size(); ++i)
+    if (shaders[i].vertices && (mascaras[i] & SPEC_CONSTANT_ENTRADA_DIRECTA))
+      trabajo.push_back({i, 0, 1});
+  const size_t count = trabajo.size();
+  for (size_t j = 0; j < count; ++j) {
+    auto v = trabajo[j];
+    if (shaders[v.shader].vertices && (mascaras[v.shader] & SPEC_CONSTANT_ENTRADA_DIRECTA)) {
+      v.especializacion |= SPEC_CONSTANT_ENTRADA_DIRECTA;
+      trabajo.push_back(v);
+    } else if (!shaders[v.shader].vertices && mascaras[v.shader] != ~0u &&
+               (mascaras[v.shader] & SPEC_CONSTANT_POST_LIGERO)) {
+      v.especializacion |= SPEC_CONSTANT_POST_LIGERO;
+      trabajo.push_back(v);
+    }
   }
   // The distinct variants. The cache key: the value masked to what the shader reads, and the kept interpolators of
   // a vertex shader.

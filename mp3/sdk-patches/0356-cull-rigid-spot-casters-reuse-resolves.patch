@@ -1,0 +1,446 @@
+diff --git a/include/rex/x360/deko/geometria.h b/include/rex/x360/deko/geometria.h
+index 2a5d0af..8307ef3 100644
+--- a/include/rex/x360/deko/geometria.h
++++ b/include/rex/x360/deko/geometria.h
+@@ -36,6 +36,7 @@
+ #pragma once
+ 
+ #include <deko3d.h>
++#include <rex/x360/deko/limites_sombra.h>
+ 
+ #include <array>
+ #include <cstdint>
+@@ -113,6 +114,7 @@ class AlmacenGeometria {
+   }
+   // The draw binds it in work `trabajo` (the one being recorded).
+   void Usar(Entrada* e, uint64_t trabajo);
++  const x360::LimitesSombra* LimitesPosicion(Entrada& e, uint32_t stride, uint32_t offset, bool media);
+ 
+   const Estadisticas& estadisticas() const { return estadisticas_; }
+   uint64_t bytes_usados() const { return bytes_usados_; }
+@@ -120,6 +122,9 @@ class AlmacenGeometria {
+   size_t entradas() const { return tabla_.size(); }
+ 
+   struct Entrada {
++    x360::LimitesSombra limites{};
++    uint32_t formato_limites = 0;
++    bool limites_validos = false;
+     uint64_t datos = 0;
+     uint64_t modo = 0;
+     uint64_t huella = 0;
+diff --git a/include/rex/x360/deko/limites_sombra.h b/include/rex/x360/deko/limites_sombra.h
+new file mode 100644
+index 0000000..3eb2917
+--- /dev/null
++++ b/include/rex/x360/deko/limites_sombra.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++
++namespace rex::x360 {
++
++struct LimitesSombra {
++  float min[3], max[3];
++};
++
++// The rigid caster VS transforms xyz by rows 0..3, then by shadow rows 57..60.
++// Bound each multiply-add separately in world and clip space. The outward
++// allowance covers float rounding, cancellation, and denormals on the GPU.
++inline bool FueraDelFoco(const LimitesSombra& box, const float* world, const float* shadow) {
++  auto transform = [](const LimitesSombra& in, const float* matrix, int col, float& lo, float& hi) {
++    lo = hi = matrix[12 + col];
++    float scale = std::abs(lo);
++    for (int j = 0; j < 3; ++j) {
++      const float a = in.min[j] * matrix[4*j + col], b = in.max[j] * matrix[4*j + col];
++      scale += std::max(std::abs(a), std::abs(b));
++      lo += std::min(a,b);
++      hi += std::max(a,b);
++    }
++    const float pad = (1.0f + scale) * 0.00001f;
++    lo -= pad;
++    hi += pad;
++    return std::isfinite(lo) && std::isfinite(hi);
++  };
++  LimitesSombra scene;
++  for (int i = 0; i < 3; ++i)
++    if (!transform(box, world, i, scene.min[i], scene.max[i])) return false;
++  float w0, w1;
++  if (!transform(scene, shadow, 3, w0, w1)) return false;
++  if (w1 < 0) return true;
++  // Enabled only for a normal clipped viewport >=64 pixels. Include the
++  // shader's half-pixel translation in both directions. Never cull on Z.
++  const float edge = w1 + std::max(std::abs(w0), w1) / 32.0f;
++  for (int axis = 0; axis < 2; ++axis) {
++    float lo, hi;
++    if (transform(scene, shadow, axis, lo, hi) && (lo > edge || hi < -edge)) return true;
++  }
++  return false;
++}
++
++}  // namespace rex::x360
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index e12ce85..e1b1ad9 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -19,6 +19,7 @@
+ 
+ #pragma once
+ 
++#include <rex/x360/deko/resolve_color.h>
+ #include <deko3d.h>
+ #include <rex/x360/shader_entry.h>
+ #include <rex/x360/render_hooks.h>
+@@ -95,6 +96,7 @@ struct ImagenDk {
+   int8_t exp_previo = 0;
+   mutable int8_t exp_leida = 0;
+   mutable bool exp_leida_valida = false;
++  uint64_t escritura_color = 0;  // modifications of the physical image used by full color resolves
+   uint64_t serie = 0;  // unique per creation: the key of its descriptors
+   uint64_t version = 0;  // resolved textures: goes up every time a resolve writes it (the cubemaps' faces)
+   // Render targets only, and they stay with the target when its image is swapped (IntercambiarImagenes):
+@@ -186,6 +188,7 @@ struct EntradaVerticesDk {
+   std::vector<Enlace> enlaces;
+   std::array<DkVtxBufferState, 16> estado_bufers{};
+   std::array<uint32_t, 16> remapeos{};  // g_InputRemap by location
++  bool entrada_directa = false;
+   uint32_t especializacion = 0;         // bit 0: a packed 10_11_11 normal
+   struct Atributo {
+     uint32_t ubicacion, enlace, offset;
+@@ -301,6 +304,8 @@ class RenderDk final : public DestinosNativos {
+                 bool reducir2x2 = false);   // each destination texel the average of 2x2 source texels (x0, y0 halved)
+   ImagenDk* EdramVistaReducible(const ImagenDk& vista, uint32_t filas);
+   bool rop_sin_barrera_ = true;
++  uint64_t foco_probados_ = 0, foco_descartados_ = 0, resolves_reusados_ = 0;
++  uint64_t epoch_resolve_ = 0;  // transfers and untracked/deferred writers
+   uint32_t diag_swaps_ = 0;  // x360_diag_swaps
+   // x360_texturas_por_escritura: rechecks a bulk write caused, and content changes found with and without one.
+   uint64_t texturas_por_escritura_ = 0, cambios_con_escritura_ = 0, cambios_sin_escritura_ = 0;
+@@ -411,6 +416,7 @@ class RenderDk final : public DestinosNativos {
+   const ImagenDk* TexturaResuelta(uint32_t direccion, uint32_t ancho = 0, uint32_t alto = 0);
+   struct Resuelta {
+     ImagenDk imagen;
++    FirmaResolve ultima_copia{};
+     uint32_t formato_guest = 0;
+     uint64_t ultima_escritura = 0;
+   };
+diff --git a/include/rex/x360/deko/resolve_color.h b/include/rex/x360/deko/resolve_color.h
+new file mode 100644
+index 0000000..c35372d
+--- /dev/null
++++ b/include/rex/x360/deko/resolve_color.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::x360 {
++
++// Only used for a complete 1:1 color resolve starting at (0,0) on both images.
++// The image identities then also fix the rectangle and the host formats.
++struct FirmaResolve {
++  uint64_t trabajo, epoch, serie_origen, escritura_origen, serie_destino, escritura_destino, version;
++  uint32_t formato;
++  float escala;
++  bool sanear;
++  bool operator==(const FirmaResolve&) const = default;
++};
++
++}  // namespace rex::x360
+diff --git a/include/rex/x360/shader_entry.h b/include/rex/x360/shader_entry.h
+index 26e16af..ab96184 100644
+--- a/include/rex/x360/shader_entry.h
++++ b/include/rex/x360/shader_entry.h
+@@ -46,6 +46,7 @@ struct EntradaShader {
+   uint32_t kills = 0;
+   bool descarta = false;
+   bool sombra_minimo = false;
++  bool sombra_rigida = false;  // position.xyz * world(c0) * spotlight(c57)
+   uint32_t constantes_bytes = 256 * 16;
+ };
+ 
+diff --git a/include/rex/x360/xenos.h b/include/rex/x360/xenos.h
+index 24f3564..2a5e31b 100644
+--- a/include/rex/x360/xenos.h
++++ b/include/rex/x360/xenos.h
+@@ -411,7 +411,10 @@ inline uint32_t CodigoRemapeo(uint32_t original, uint32_t parcheado) {
+     const uint32_t o = (original >> (i * 3)) & 0x7;
+     const uint32_t d = (parcheado >> (i * 3)) & 0x7;
+     if (o <= 3 && d != 7) {
+-      codigo = (codigo & ~(uint32_t(0x7) << (o * 3))) | (d << (o * 3));
++      // remapInput skips its four dynamic channel selects for 0xFFF.
++      // An explicit read of the same lane has exactly the identity meaning.
++      const uint32_t source = d == o ? 7u : d;
++      codigo = (codigo & ~(uint32_t(0x7) << (o * 3))) | (source << (o * 3));
+     }
+   }
+   return codigo;
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index abe56fb..cfcd499 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -104,6 +104,7 @@ REXCVAR_DEFINE_BOOL(x360_resolver_color_sin_copia, false, "X360",
+                     "Un resolve de color de un destino entero (desde la fila 0, todo su ancho, sin conversion) da a la "
+                     "textura la imagen del destino en vez de copiar sus pixeles (la textura ve sus primeras filas) y el "
+                     "destino recibe otra; si el juego vuelve a dibujar en el sin borrarlo, se le devuelve el contenido");
++REXCVAR_DEFINE_BOOL(x360_reusar_resolve, true, "X360", "Reusa un resolve completo si ninguna de las dos imagenes ha cambiado");
+ REXCVAR_DEFINE_BOOL(x360_resolver_color_al_borrar, true, "X360",
+                     "Entrega una imagen de color sin compresion al resolve que tambien borra su origen; "
+                     "copia normalmente si quedan filas vivas, si se lee de vuelta o si cambia el formato");
+@@ -870,6 +871,7 @@ void RenderDk::BarreraTransferencia() {
+ }
+ 
+ void RenderDk::AntesDeTransferir() {
++  ++epoch_resolve_;
+   if (trabajo_3d_sin_barrera_) {
+     BarreraTransferencia();  // the draws that wrote the source, and the ones that sampled the destination
+     trabajo_3d_sin_barrera_ = false;
+@@ -1012,6 +1014,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   if (!directa) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++  ++destino.escritura_color;
+   ++copias_3d_;
+   copias_directas_ += directa;
+   copia3d_pendiente_ = true;
+@@ -1117,6 +1120,7 @@ void RenderDk::DestruirImagen(ImagenDk& imagen) {
+ }
+ 
+ void RenderDk::PrepararDestino(ImagenDk& imagen) {
++  ++imagen.escritura_color;
+   AsegurarTrabajo();
+   MarcarGpu(kGpuBorrados);
+   // The values as the game's clears write them: color 0, and depth 1.0 with stencil 0 as RB_DEPTH_CLEAR.
+@@ -1893,8 +1897,19 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // A k_32_FLOAT one kept to real values (x360_f14_sanear) goes through the 3D engine's clamp even when it is read
+         // back: GTA IV's luminance chain is mostly such small resolves (80x45 down to the 8x1 exposure).
+         const bool sanear_f14 = formato_color == 14 && REXCVAR_GET(x360_f14_sanear);
++        const bool cacheable = !reducida && !encoger && !se_lee && !capa && !a_frontal &&
++            !x0 && !y0 && !dx && !dy && ancho == resuelta->imagen.ancho && alto == resuelta->imagen.alto &&
++            REXCVAR_GET(x360_reusar_resolve);
++        auto firma = [&]() -> FirmaResolve {
++          return {trabajo_, epoch_resolve_, destino_render->serie, destino_render->escritura_color,
++                  resuelta->imagen.serie, resuelta->imagen.escritura_color, resuelta->imagen.version,
++                  formato_color, escala_8bits, sanear_f14};
++        };
+         bool escalada_3d = false;
+-        if (encoger || (se_lee && escala_exp == 1.0f && !sanear_f14) ||
++        if (cacheable && resuelta->ultima_copia == firma()) {
++          escalada_3d = true;
++          ++resolves_reusados_;
++        } else if (encoger || (se_lee && escala_exp == 1.0f && !sanear_f14) ||
+             !(escalada_3d = Copiar3D(reducida ? *reducida : *destino_render, uint32_t(x0), uint32_t(y0), ancho, alto,
+                                      resuelta->imagen, dx, dy, nullptr,
+                                      formato_color == 3 || formato_color == 12 ||
+@@ -1920,6 +1935,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         }
+         resuelta->ultima_escritura = ++secuencia_resueltas_;
+         ++resuelta->imagen.version;
++        resuelta->ultima_copia = cacheable && escalada_3d ? firma() : FirmaResolve{};
+         resuelta->imagen.exp_previo = int8_t(escalada_3d ? exp_previo : 0);
+         resuelta->imagen.entero16 =
+             (formato_destino == 25 || formato_destino == 26) && (formato_color == 3 || formato_color == 12);
+@@ -2102,6 +2118,7 @@ void RenderDk::BorrarFilas(ImagenDk& destino, uint32_t i, uint32_t desde, uint32
+     // The clear also sets the ZCULL data of the bound depth (deko3d).
+     dkCmdBufClearDepthStencil(cmd, !destino.borrado_solo_estencil, destino.borrado_z, 0xFF, destino.borrado_estencil);
+   } else {
++    ++destino.escritura_color;
+     const float* c = destino.borrado_color;
+     dkCmdBufClearColorFloat(cmd, i, DkColorMask_RGBA, c[0], c[1], c[2], c[3]);
+   }
+@@ -2161,6 +2178,7 @@ void RenderDk::MaterializarFrontal() {
+ }
+ 
+ void RenderDk::IntercambiarImagenes(ImagenDk& destino, ImagenDk& resuelta) {
++  ++epoch_resolve_;
+   std::swap(destino.imagen, resuelta.imagen);
+   std::swap(destino.memoria, resuelta.memoria);
+   std::swap(destino.serie, resuelta.serie);  // the descriptors go with their image
+@@ -2220,6 +2238,7 @@ bool RenderDk::IntercambiarColorConTextura(ImagenDk& destino, ImagenDk& textura)
+   LiberarDescriptoresDe(textura.serie);
+   LiberarDescriptoresDe(destino.serie);
+   borrado_previo_.erase(destino.serie);
++  ++epoch_resolve_;
+   textura.imagen = imagen_textura;
+   textura.memoria = destino.memoria;
+   textura.memoria_alto = destino.alto;
+@@ -3426,6 +3445,8 @@ void RenderDk::InformePeriodico() {
+       frontal_apagado_ ? "APAGADO por una lectura tardia" : "activo", double(bandas_completadas_ - informe_bandas_) / fotogramas,
+       dibujos ? double(registros_empujados_ - informe_registros_empujados_) / double(dibujos) : 0.0,
+       dibujos ? double(empujes_ - informe_empujes_) / double(dibujos) : 0.0);
++  X360_INFORME("[deko3d] acumulado: focos {} mallas probadas, {} descartadas; {} resolves completos reusados",
++               foco_probados_, foco_descartados_, resolves_reusados_);
+   X360_INFORME(
+       "[deko3d] por fotograma: {:.1f} rectangulos compactos, {:.2f} recortes HDR fusionados, {:.1f} dibujos Z temprana con estencil de lectura",
+       double(rectangulos_compactos_ - informe_rectangulos_compactos_) / fotogramas,
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 03b20e2..a2f6bb7 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -46,6 +46,7 @@ REXCVAR_DEFINE_BOOL(x360_perfil_solo_marcas, false, "X360",
+                     "Mide los dibujos sin repetirlos ni insertar barreras completas en el perfil");
+ REXCVAR_DEFINE_BOOL(x360_z_estencil_lectura, true, "X360",
+                     "Descarta pronto fragmentos ocultos cuando profundidad y estencil son de solo lectura");
++REXCVAR_DEFINE_BOOL(x360_descartar_fuera_foco, true, "X360", "Descarta mallas rigidas fuera del foco antes de dibujar su sombra");
+ REXCVAR_DEFINE_BOOL(x360_rectangulos_compactos, true, "X360", "Emite solo los grupos de atributos que consume el pixel shader");
+ REXCVAR_DECLARE(bool, x360_volcado_en_vivo);  // destinos.cpp
+ REXCVAR_DECLARE(bool, x360_traza_fetch_escalado);  // texturas.cpp (0312)
+@@ -711,11 +712,20 @@ bool RenderDk::CalcularEntrada(const PeticionDibujo& p, EntradaVerticesDk& entra
+     }
+     entrada.n_atributos = std::max(entrada.n_atributos, uint32_t(ubicacion) + 1);
+     // g_InputRemap has 16: the translator reads the locations above them without a remap.
+-    if (ubicacion < int32_t(entrada.remapeos.size()))
+-      entrada.remapeos[uint32_t(ubicacion)] = CodigoRemapeo(original, d1 & 0xFFF);
++    if (ubicacion < int32_t(entrada.remapeos.size())) {
++      uint32_t code = CodigoRemapeo(original, d1 & 0xFFF);
++      // A three-component float attribute already supplies W=1 to the shader.
++      if (tamano == DkVtxAttribSize_3x32 && tipo == DkVtxAttribType_Float && (code >> 9) == 5)
++        code |= 7u << 9;
++      entrada.remapeos[uint32_t(ubicacion)] = code;
++    }
+     entrada.lista.push_back({uint32_t(ubicacion), enlace, uint32_t(offset)});
+     ubicaciones_usadas |= uint32_t(1) << ubicacion;
+   }
++  // Computed once per vertex declaration. Only spot-caster variants read this bit.
++  entrada.entrada_directa = std::all_of(entrada.remapeos.begin(), entrada.remapeos.end(), [](uint32_t code) {
++    return code == kRemapeoIdentidad;
++  });
+   for (size_t b = 0; b < entrada.enlaces.size(); ++b) {
+     // Stride 0: every vertex reads the same element (Unreal Engine 3 binds a default stream that way, for example
+     // the vertex color of meshes without one). Bound with stride 0 too; those draws used to be rejected (cause 25).
+@@ -1007,6 +1017,7 @@ void RenderDk::EmitirCieloPendiente() {
+   }
+   cielo_pendiente_ = false;
+   ++cielo_emitidos_;
++  ++epoch_resolve_;
+   const CieloDk& c = cielo_;
+   const Grabado& e = c.estado;
+   DkCmdBuf cmd = nucleo_.comandos();
+@@ -2123,6 +2134,35 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+     { if (diag) REXLOG_INFO("[diag-ps] {:016X} sale: encuadre vacio", p.ps->huella_contenedor); return true; }  // empty viewport or scissor
+   }
++  if (p.vs->sombra_rigida && !sin_recorte && tipo == 4 && viewport[2] >= 64 && std::abs(viewport[3]) >= 64 &&
++      (entrada->remapeos[0] & 0x1FFu) == 0x1FFu && entrada->a_entero.empty() && geometria_.activo() &&
++      REXCVAR_GET(x360_descartar_fuera_foco)) {
++    const auto& a = entrada->atributos[0];
++    const bool media = a.size == DkVtxAttribSize_4x16;
++    if (!a.isFixed && a.bufferId < entrada->enlaces.size() && a.type == DkVtxAttribType_Float &&
++        (media || a.size == DkVtxAttribSize_3x32 || a.size == DkVtxAttribSize_4x32)) {
++      const auto& origen = origenes[a.bufferId];
++      const uint32_t stride = entrada->enlaces[a.bufferId].zancada;
++      if (origen.bytes >= 4096 && uint64_t(vertices) * stride == origen.bytes) {
++        auto bloque = geometria_.Buscar(origen.datos, origen.bytes, uint64_t(origen.orden), origen.bytes,
++            [&](uint8_t* dest, uint32_t&, uint32_t&) {
++              CopiarVertices(TrabajoCopia{origen.datos, dest, origen.bytes / 4, origen.orden});
++            });
++        if (bloque.gpu) {
++          if (const auto* box = geometria_.LimitesPosicion(*bloque.entrada, stride, a.offset, media)) {
++            float world[16], shadow[16];
++            std::memcpy(world, r + kRegConstantesVs, sizeof(world));
++            std::memcpy(shadow, r + kRegConstantesVs + 57 * 4, sizeof(shadow));
++            ++foco_probados_;
++            if (FueraDelFoco(*box, world, shadow)) {
++              ++foco_descartados_;
++              return true;
++            }
++          }
++        }
++      }
++    }
++  }
+   // The useful area of the bound targets: nothing is drawn below the scissor. If this draw reaches rows the last
+   // clear of a target left as they were, they are cleared first (nfsmw_dk_borrar_area_util).
+   {
+@@ -2150,6 +2190,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+         CompletarBanda(*imagen, hasta, true, i);
+         // The rows this view writes (edram.cpp): those of a target the draw writes to.
+         if ((mascaras >> (i * 4)) & 0xF) {
++          ++imagen->escritura_color;
+           imagen->edram_filas = std::max(imagen->edram_filas, hasta);
+         }
+       }
+@@ -2330,7 +2371,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   AntesDe3D();  // a transfer recorded since the pass began (a cubemap's faces) is finished first
+ 
+   // --- Shaders
+-  const DkShader* vs = ShaderDe(*p.vs, especializacion,
++  const DkShader* vs = ShaderDe(*p.vs, especializacion | (entrada->entrada_directa ? 1u << 20 : 0u),
+                                 REXCVAR_GET(nfsmw_dk_todas_las_salidas) ? kTodasLasSalidas
+                                 : ps                                    ? InfoDe(*ps).interpoladores
+                                                                         : 0u);
+diff --git a/src/x360/deko/edram.cpp b/src/x360/deko/edram.cpp
+index 74e162b..a5d01ed 100644
+--- a/src/x360/deko/edram.cpp
++++ b/src/x360/deko/edram.cpp
+@@ -715,6 +715,7 @@ uint32_t RenderDk::VistaEstencil(const ImagenDk& imagen) {
+ }
+ 
+ bool RenderDk::EdramTransferir(ImagenDk& origen, ImagenDk& destino, uint32_t desde, uint32_t cuantas) {
++  ++destino.escritura_color;
+   const Geometria gd = GeometriaDe(destino), go = GeometriaDe(origen);
+   const bool z = destino.profundidad;
+   const bool reinterpretar = !z && origen.edram_formato != destino.edram_formato;
+@@ -981,6 +982,7 @@ bool RenderDk::EdramBorrarComo(const ImagenDk& origen, const TejaEdram& teja, Im
+   } else {
+     dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
+     dkCmdBufSetScissors(cmd, 0, &tijera, 1);
++    ++destino.escritura_color;
+     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, teja.valor[0], teja.valor[1], teja.valor[2], teja.valor[3]);
+   }
+   borrado_previo_.erase(destino.serie);
+diff --git a/src/x360/deko/geometria.cpp b/src/x360/deko/geometria.cpp
+index 66a469b..93c3ade 100644
+--- a/src/x360/deko/geometria.cpp
++++ b/src/x360/deko/geometria.cpp
+@@ -8,6 +8,7 @@
+ #include <xxhash.h>
+ 
+ #include <algorithm>
++#include <cstring>
+ 
+ #include <rex/ui/deko3d/nucleo.h>
+ #include <rex/cvar.h>
+@@ -312,10 +313,41 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
+ }
+ 
+ void AlmacenGeometria::Admitida(const Resultado& r) {
++  r.entrada->formato_limites = 0;  // new immutable GPU block
+   r.entrada->vmin = r.vmin;
+   r.entrada->vmax = r.vmax;
+ }
+ 
++// Read exactly the immutable, endian-converted block the GPU would draw, once
++// per layout/admission. A sampled guest hash may deliberately retain older data.
++const x360::LimitesSombra* AlmacenGeometria::LimitesPosicion(Entrada& e, uint32_t stride, uint32_t offset, bool media) {
++  const uint32_t word = media ? 2 : 4;
++  if (!stride || stride > 1020 || offset + 3 * word > stride || e.bytes < stride || e.bytes % stride) return nullptr;
++  const uint32_t layout = (stride << 16) | (offset << 1) | uint32_t(media);
++  if (e.formato_limites != layout) {
++    e.formato_limites = layout;
++    e.limites_validos = false;
++    for (uint32_t pos = 0; pos < e.bytes; pos += stride) {
++      const uint8_t* src = cpu_ + e.offset + pos + offset;
++      for (uint32_t j = 0; j < 3; ++j) {
++        float v;
++        if (media) {
++          _Float16 f;
++          std::memcpy(&f, src + j * 2, 2);
++          v = float(f);
++        } else {
++          std::memcpy(&v, src + j * 4, 4);
++        }
++        if (!std::isfinite(v)) return nullptr;
++        e.limites.min[j] = pos ? std::min(v, e.limites.min[j]) : v;
++        e.limites.max[j] = pos ? std::max(v, e.limites.max[j]) : v;
++      }
++    }
++    e.limites_validos = true;
++  }
++  return e.limites_validos ? &e.limites : nullptr;
++}
++
+ void AlmacenGeometria::Usar(Entrada* e, uint64_t trabajo) {
+   if (e) {
+     e->trabajo = trabajo;

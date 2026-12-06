@@ -29,6 +29,15 @@ for d in "$OUT/console_dumps" ${EXTRA:+"$EXTRA"} ${FXC:+"$FXC"}; do
     [ -f "$f" ] && cp -n "$f" "$OUT/shaders_extracted/" || true
   done
 done
+# The HUD VS is assembled separately from the game's shader-create dumps. Add it
+# only to a game library: a pack containing just this VS would hide missing input.
+if ! compgen -G "$OUT/shaders_extracted/ps_*.bin" > /dev/null; then
+  echo "shaders: no game pixel shaders in console_dumps, EXTRA or FXC" >&2
+  exit 1
+fi
+python3 "$ROOT/mp3/tools/hud_shader.py" "$OUT/shaders_extracted"
+python3 "$ROOT/mp3/tools/cloth_shaders.py" "$OUT/shaders_extracted"
+python3 "$ROOT/mp3/tools/xdk_rect_shaders.py" "$OUT/codegen/image.bin" "$OUT/shaders_extracted"
 echo "shaders: $(ls "$OUT/shaders_extracted" | grep -c '^vs_') VS, $(ls "$OUT/shaders_extracted" | grep -c '^ps_') PS"
 # The variants the console compiled in the background in earlier sessions (tools/dksh_variants.py) go in the cache too.
 DKSH=1 VARIANTES="$ROOT/mp3/dksh_variants.txt" "$ROOT/shaders/build_library.sh" "$OUT/shaders_extracted" "$OUT/shaders"
